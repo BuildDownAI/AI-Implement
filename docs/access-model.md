@@ -23,11 +23,11 @@ Two rules are enforced at write time rather than left to the caller:
 
 ## Where the list comes from
 
-`OAUTH_ALLOWED_DOMAINS` and `OAUTH_ALLOWED_EMAILS` **seed** the allowlist. They apply while nothing is stored, and the **first save at `/admin#access` hands authority to the database permanently** — from then on the environment values are displayed on that page as stale, and never consulted.
+`OAUTH_ALLOWED_DOMAINS` and `OAUTH_ALLOWED_EMAILS` **seed** the allowlist. They apply while nothing is stored, and the **first save at `/admin#access` or the first `add_access_entry` addition hands authority to the database permanently** — from then on the environment values are displayed on that page as stale, and never consulted.
 
 The handover is deliberately operator-driven, never a boot-time migration. Two consequences worth knowing:
 
-- An existing deployment that never opens the Access page behaves exactly as it did before the page existed.
+- An existing deployment that never opens the Access page and never calls `add_access_entry` behaves exactly as it did before the page existed.
 - The fallback is a safety net, not a revert. An empty stored table means the environment values apply again, so a lost volume degrades to the seed rather than locking everyone out. Emptying the list deliberately is refused: the self-lockout guard sees a stored list that no longer admits its author.
 
 ## Sign-in providers
@@ -211,6 +211,16 @@ The Access page renders the recent entries, summarizing each as added / removed 
 - **A signed-in identity is required.** `POST /api/access` answers 403 to a session with no address, because the change could not be attributed to anyone.
 
 Self-lockout and last-admin both run *inside* the transaction and against the real post-write result, so neither can be fooled by predicting the outcome, and a refusal rolls the whole save back including its audit row. The shape rules above — a domain cannot be `admin`, and the 200-entry cap — are checked earlier, before the transaction opens.
+
+## Adding an address through `/mcp`
+
+An admin can admit one person from an agent session with `add_access_entry` (`docs/mcp-server.md`), without opening the Access page.
+
+- **Human admin only.** The tool is `role: "admin"` and refuses a `system`, service, access-code or incomplete human identity with `access-entry-human-admin-required`: a change to who gets in must name a person, and a `system` caller carries `admin` but is no person.
+- **Add-only.** It never removes an entry, adds a domain or changes a role. A listed address keeps its role and answers `unchanged`, so a role change stays a decision for the Access page.
+- **The seed handover.** When nothing is stored yet, the addition saves the whole environment seed plus the new address rather than the new address alone — otherwise the first stored save would silently drop every seed entry.
+- **The same guards and audit row.** The write goes through `saveAccessEntries`, so the self-lockout and last-admin guards and the `access_audit` row are exactly the page's. A guard that refuses the save answers `access-entry-not-saved`, and nothing is written.
+- **The organization-role limit.** An admin admitted only by the BuildDown organization role and by no entry in the resulting list is refused by the self-lockout guard, so the answer is `access-entry-not-saved`. The Access page has the same limit: the guard matches the caller against the list being saved, and an organization-role grant is not a stored entry.
 
 ## Recovery from lockout
 

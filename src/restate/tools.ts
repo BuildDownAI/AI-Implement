@@ -32,7 +32,7 @@ import { modelPrices } from "./model-prices.js";
 import * as restate from "@restatedev/restate-sdk";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
-import { setBuilddownAccess, type AccessRole } from "../access-entries.js";
+import { addAccessAddress, setBuilddownAccess, type AccessRole } from "../access-entries.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, mappingRowExists, resolveReviewProcessId, type RepoMapping } from "../config.js";
@@ -3125,6 +3125,42 @@ export const createAdminSignInLinkTool = tool(
   },
 );
 
+export const ADD_ACCESS_ENTRY_DESCRIPTION =
+  "Add one email address to this orchestrator's sign-in access list with role `user` or `admin`. Admin role, human caller only. It only adds: it never removes an entry, adds a domain, or changes a role — a listed address keeps its role. Answers `{ status, email, role }` (`status` is `added` or `unchanged`), also in structuredContent. Refusals: `access-entry-invalid-email` (not an email address), `access-list-full` (the 200-entry cap), `access-entry-not-saved` (a lockout guard refused the save), and `access-entry-human-admin-required` (a non-human or non-admin caller, or an identity with no email, provider or subject).";
+
+export const AddAccessEntryArgsSchema = z
+  .object({ email: z.string().min(1).max(320), role: z.enum(["user", "admin"]) })
+  .strict();
+
+export const addAccessEntryTool = tool(
+  {
+    description: ADD_ACCESS_ENTRY_DESCRIPTION,
+    input: AddAccessEntryArgsSchema,
+    role: "admin",
+    operation: "write",
+    // The target address and the role are the write's subject; the actor already carries the caller.
+    auditDetail: (input) => `email=${auditIdentity(input.args.email)} role=${input.args.role}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    // Role alone is not the human boundary: a system caller carries admin, and a service or
+    // control-plane caller carries no identity. Identity fields arrive only in `caller`.
+    const { kind, email, sub, provider, role } = input.caller;
+    if (kind !== "human" || role !== "admin" || !email || !sub || !provider) {
+      return toolError("access-entry-human-admin-required");
+    }
+    // One journaled step: a keyed retry returns the original answer and writes no second audit
+    // row, because the first answer is replayed instead of the function running again.
+    const result = await ctx.run(
+      "add access entry",
+      () => addAccessAddress(input.args.email, input.args.role, { provider, sub, email }),
+      { maxRetryAttempts: 1 },
+    );
+    if (!result.ok) return toolError(result.error);
+    const answer = { status: result.status, email: result.email, role: result.role };
+    return { structuredContent: answer, content: [{ type: "text", text: JSON.stringify(answer) }] };
+  },
+);
+
 export const orchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
@@ -3197,5 +3233,6 @@ export const orchestratorTools = restate.service({
     unpark_issue: unparkIssueTool,
     list_parked_issues: listParkedIssuesTool,
     create_admin_sign_in_link: createAdminSignInLinkTool,
+    add_access_entry: addAccessEntryTool,
   },
 });

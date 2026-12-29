@@ -413,6 +413,51 @@ export function saveAccessEntries(
   refreshEffectiveAllowlist();
 }
 
+export type AddAccessAddressResult =
+  | { ok: true; status: "added" | "unchanged"; email: string; role: AccessRole }
+  | { ok: false; error: "access-entry-invalid-email" | "access-list-full" | "access-entry-not-saved" };
+
+/**
+ * Add one address to the list in force, keeping every entry already there. Add-only: a listed
+ * address keeps its role, and this never removes an entry or adds a domain.
+ *
+ * The start list is the stored list, or the environment seed when nothing is stored yet — the
+ * first stored save moves authority from the environment to the database permanently, so saving
+ * the new address alone would drop every seed entry. Synchronous with no await between the read
+ * and the save, so a second caller cannot change the list in between. The save goes through
+ * `saveAccessEntries`, so the lockout guards and the audit row are the page's own.
+ */
+export function addAccessAddress(
+  email: string,
+  role: AccessRole,
+  actor: { provider: string; sub: string; email: string },
+): AddAccessAddressResult {
+  const normalized = email.trim().toLowerCase();
+  if (!ADDRESS_SHAPE.test(normalized)) return { ok: false, error: "access-entry-invalid-email" };
+
+  const stored = listAccessEntries();
+  const start = stored.length > 0 ? stored : getEnvAllowlist();
+
+  // Checked before the cap, so a listed address in a full list is `unchanged`, not `access-list-full`.
+  const existing = start.find((e) => e.kind === "address" && e.value === normalized);
+  if (existing) return { ok: true, status: "unchanged", email: normalized, role: existing.role };
+
+  // `saveAccessEntries` has no cap of its own, and an environment seed can exceed 200.
+  if (start.length >= MAX_ACCESS_ENTRIES) return { ok: false, error: "access-list-full" };
+
+  const next: AccessEntryInput[] = start.map(({ kind, value, role: entryRole }) => ({ kind, value, role: entryRole }));
+  next.push({ kind: "address", value: normalized, role });
+
+  try {
+    saveAccessEntries(next, actor.email, { mustAdmit: actor });
+  } catch (err) {
+    // The fixed answer hides which guard refused, so the cause goes to the log.
+    console.warn(`[access] add_access_entry save refused for ${normalized}:`, err);
+    return { ok: false, error: "access-entry-not-saved" };
+  }
+  return { ok: true, status: "added", email: normalized, role };
+}
+
 /** Delete every binding of an address, so its next sign-in through each provider binds afresh. */
 export function clearAccessBindings(value: string, actor: string | null): number {
   const key = value.trim().toLowerCase();

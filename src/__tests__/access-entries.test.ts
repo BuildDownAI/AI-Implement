@@ -229,6 +229,160 @@ describe("saveAccessEntries — the last-admin guard", () => {
   });
 });
 
+describe("addAccessAddress", () => {
+  const actor = { provider: "google", sub: "google|admin", email: "admin@eudoxus.ai" };
+
+  const auditCount = () =>
+    (dedup.getDb().prepare("SELECT COUNT(*) AS n FROM access_audit").get() as { n: number }).n;
+
+  beforeEach(() => {
+    delete process.env.OAUTH_ALLOWED_DOMAINS;
+    delete process.env.OAUTH_ALLOWED_EMAILS;
+    // The self-lockout guard evaluates the saved list, so the caller must already be admitted.
+    access.saveAccessEntries([{ kind: "address", value: actor.email, role: "admin" }], "setup@eudoxus.ai");
+  });
+
+  it("refuses an address that is not an email and writes nothing", () => {
+    const before = auditCount();
+    expect(access.addAccessAddress("not-an-address", "user", actor)).toEqual({
+      ok: false,
+      error: "access-entry-invalid-email",
+    });
+    expect(access.listAccessEntries().map((e) => e.value)).toEqual([actor.email]);
+    expect(auditCount()).toBe(before);
+  });
+
+  it("leaves a listed address unchanged with its listed role, even when another role is asked for", () => {
+    access.saveAccessEntries(
+      [
+        { kind: "address", value: actor.email, role: "admin" },
+        { kind: "address", value: "ada@eudoxus.ai", role: "user" },
+      ],
+      "setup@eudoxus.ai",
+    );
+    const before = auditCount();
+
+    expect(access.addAccessAddress("  Ada@Eudoxus.AI ", "admin", actor)).toEqual({
+      ok: true,
+      status: "unchanged",
+      email: "ada@eudoxus.ai",
+      role: "user",
+    });
+    expect(access.listAccessEntries().find((e) => e.value === "ada@eudoxus.ai")!.role).toBe("user");
+    expect(auditCount()).toBe(before);
+  });
+
+  it("refuses when the start list already holds the 200-entry cap", () => {
+    const entries: { kind: "address"; value: string; role: "user" | "admin" }[] = Array.from(
+      { length: 200 },
+      (_, i) => ({ kind: "address", value: `user${i}@eudoxus.ai`, role: "user" }),
+    );
+    entries[0] = { kind: "address", value: actor.email, role: "admin" };
+    access.saveAccessEntries(entries, "setup@eudoxus.ai");
+    const before = auditCount();
+
+    expect(access.addAccessAddress("new@eudoxus.ai", "user", actor)).toEqual({
+      ok: false,
+      error: "access-list-full",
+    });
+    expect(access.listAccessEntries()).toHaveLength(200);
+    expect(auditCount()).toBe(before);
+  });
+
+  it("answers unchanged for a listed address even when the list is full", () => {
+    const entries: { kind: "address"; value: string; role: "user" | "admin" }[] = Array.from(
+      { length: 200 },
+      (_, i) => ({ kind: "address", value: `user${i}@eudoxus.ai`, role: "user" }),
+    );
+    entries[0] = { kind: "address", value: actor.email, role: "admin" };
+    entries[1] = { kind: "address", value: "ada@eudoxus.ai", role: "user" };
+    access.saveAccessEntries(entries, "setup@eudoxus.ai");
+    const before = auditCount();
+
+    expect(access.addAccessAddress("ada@eudoxus.ai", "admin", actor)).toEqual({
+      ok: true,
+      status: "unchanged",
+      email: "ada@eudoxus.ai",
+      role: "user",
+    });
+    expect(auditCount()).toBe(before);
+  });
+
+  it("reports access-entry-not-saved when a guard refuses the save, leaving the list and audit unchanged", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const before = auditCount();
+      // The stranger is not on the resulting list, so the self-lockout guard refuses the save.
+      const stranger = { provider: "google", sub: "google|stranger", email: "stranger@evil.com" };
+
+      expect(access.addAccessAddress("new@eudoxus.ai", "user", stranger)).toEqual({
+        ok: false,
+        error: "access-entry-not-saved",
+      });
+      expect(access.listAccessEntries().map((e) => e.value)).toEqual([actor.email]);
+      expect(auditCount()).toBe(before);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("adds a normalized address with one audit row naming the caller", () => {
+    const before = auditCount();
+
+    expect(access.addAccessAddress("  New@Eudoxus.AI  ", "user", actor)).toEqual({
+      ok: true,
+      status: "added",
+      email: "new@eudoxus.ai",
+      role: "user",
+    });
+    expect(access.listAccessEntries().map((e) => `${e.value}:${e.role}`)).toEqual([
+      `${actor.email}:admin`,
+      "new@eudoxus.ai:user",
+    ]);
+    expect(auditCount()).toBe(before + 1);
+    const row = dedup.getDb().prepare("SELECT actor, action FROM access_audit ORDER BY id DESC LIMIT 1").get();
+    expect(row).toEqual({ actor: actor.email, action: "save" });
+  });
+
+  it("adds an address that only a domain entry covers, giving it the chosen role", () => {
+    access.saveAccessEntries(
+      [
+        { kind: "address", value: actor.email, role: "admin" },
+        { kind: "domain", value: "eudoxus.ai", role: "user" },
+      ],
+      "setup@eudoxus.ai",
+    );
+
+    expect(access.addAccessAddress("ada@eudoxus.ai", "admin", actor)).toMatchObject({
+      ok: true,
+      status: "added",
+      email: "ada@eudoxus.ai",
+      role: "admin",
+    });
+    expect(access.listAccessEntries().find((e) => e.value === "ada@eudoxus.ai")!.role).toBe("admin");
+  });
+
+  it("stores the whole environment seed plus the new address when the stored list is empty", () => {
+    dedup.getDb().prepare("DELETE FROM access_entries").run();
+    process.env.OAUTH_ALLOWED_DOMAINS = "eudoxus.ai";
+    process.env.OAUTH_ALLOWED_EMAILS = "seed-admin@eudoxus.ai";
+    const seedActor = { provider: "google", sub: "google|seed", email: "seed-admin@eudoxus.ai" };
+
+    expect(access.addAccessAddress("new@other.com", "user", seedActor)).toEqual({
+      ok: true,
+      status: "added",
+      email: "new@other.com",
+      role: "user",
+    });
+    const stored = Object.fromEntries(access.listAccessEntries().map((e) => [`${e.kind}:${e.value}`, e.role]));
+    expect(stored).toEqual({
+      "domain:eudoxus.ai": "user",
+      "address:seed-admin@eudoxus.ai": "admin",
+      "address:new@other.com": "user",
+    });
+  });
+});
+
 describe("access_entry_bindings", () => {
   const ada = (provider: string, sub: string) => ({ provider, sub, email: "ada@eudoxus.ai" });
   const adaEntry = () => access.listAccessEntries().find((e) => e.value === "ada@eudoxus.ai")!;

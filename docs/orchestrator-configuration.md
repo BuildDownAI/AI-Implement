@@ -103,7 +103,7 @@ The sign-in allowlist is a fifth shape, closest to the second: the environment a
 | `KG_BASE_REPO` | `settings` row `kg_base_repo` | Row > unset | `/admin#settings` |
 | `KG_MATERIALIZE_DIRECT` | `settings` row `kg_materialize_direct` | Row > off (rdflib) | Materialize control on `/admin#kg-pipelines` |
 | `KG_EXECUTION_MODE` | `settings` row `kg_execution_mode` | Row > Fly when configured, else GitHub Actions | Backend control on `/admin#kg-pipelines` |
-| `OAUTH_ALLOWED_DOMAINS`, `OAUTH_ALLOWED_EMAILS` | `access_entries` table | Stored list when it has entries > environment | `/admin#access`; see [access-model.md](access-model.md) |
+| `OAUTH_ALLOWED_DOMAINS`, `OAUTH_ALLOWED_EMAILS` | `access_entries` table | Stored list when it has entries > environment | `/admin#access`, or single-address additions through `add_access_entry`; see [access-model.md](access-model.md) |
 | `RUNNER_MODE` | `settings` row `runner_mode` | Recognized env value > row > `default` | Unset the variable and restart, then `/admin#runners` |
 | `FLY_PROCESS_LEVEL_SECRETS` | `settings` row `fly_process_level_secrets` | Recognized env value > row > on | Unset the variable and restart, then `/admin#runners` |
 | `FLY_SESSIONS_APP`, `FLY_SESSIONS_REGION` | Restate `RunnerBackend/fly-machines`; legacy rows `fly_sessions_app`, `fly_sessions_region` | Cached object state only (null before read or when empty); boot seed: env > row > none | `/admin#settings`, or the `set_runner_backend` tool |
@@ -142,7 +142,7 @@ The readers take the row on each call, so an admin change applies without a rest
 
 ### The sign-in allowlist
 
-`OAUTH_ALLOWED_DOMAINS` and `OAUTH_ALLOWED_EMAILS` are not copied into a table. `refreshEffectiveAllowlist` (`src/access-entries.ts`) reads the `access_entries` table, and when it has no rows builds the list from the environment (`allowlistFromEnv`) on that read. The first save at `/admin#access` writes rows, and from then on the environment is not consulted while the table has entries. The handover, the role rules, and the guards on a save are in [access-model.md](access-model.md). The `settings.allowlist-env` check reports the variables once a saved list makes them inert.
+`OAUTH_ALLOWED_DOMAINS` and `OAUTH_ALLOWED_EMAILS` are not copied into a table. `refreshEffectiveAllowlist` (`src/access-entries.ts`) reads the `access_entries` table, and when it has no rows builds the list from the environment (`allowlistFromEnv`) on that read. The first save at `/admin#access` or the first `add_access_entry` addition writes rows, and from then on the environment is not consulted while the table has entries. The handover, the role rules, and the guards on a save are in [access-model.md](access-model.md). The `settings.allowlist-env` check reports the variables once a saved list makes them inert.
 
 ### Environment overrides
 
