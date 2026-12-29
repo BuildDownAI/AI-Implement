@@ -906,7 +906,7 @@ export function handleAdminRequest(
         if (caller) return handleToolCall(req, res, caller, "control-plane", toolName, deps);
         const gate = authorizeApiRequest(req, res, url, method);
         if (!gate) return;
-        return handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", toolName, deps);
+        return handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", toolName, deps, gate.signInLink);
       })
       .catch((err) => {
         console.error("[admin] tool call failed:", err);
@@ -947,7 +947,7 @@ export function handleAdminRequest(
 
     const toolCallMatch = TOOL_CALL_ROUTE.exec(url);
     if (toolCallMatch && method === "POST") {
-      handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", decodeURIComponent(toolCallMatch[1]), deps);
+      handleToolCall(req, res, { kind: "human", email: gate.identity?.email ?? null, sub: gate.identity?.sub ?? null, provider: gate.identity?.provider ?? null, role: gate.role, grants: [] }, gate.identity?.email ?? "session", decodeURIComponent(toolCallMatch[1]), deps, gate.signInLink);
       return true;
     }
 
@@ -2699,6 +2699,12 @@ async function readToolArgs(req: http.IncomingMessage, res: http.ServerResponse)
  *
  * `call_orchestrator_tool` is unwrapped first, so the inner call takes the same checks below as
  * a direct one. `list_orchestrator_tools` is answered here rather than by a handler.
+ *
+ * `signInLink` carries the one-time-link marker from the session. A link session is read-only on
+ * the access list (AII-2536), and `add_access_entry` is the tool that writes it, so that name is
+ * refused here — after the wrapper is unwrapped — with the same 403 `handlePostAccess` answers.
+ * This route cannot defer to the tool wrapper: a link session carries a full admin identity, so
+ * the wrapper's role and human checks would both admit it.
  */
 async function handleToolCall(
   req: http.IncomingMessage,
@@ -2707,6 +2713,7 @@ async function handleToolCall(
   idempotencyScope: string,
   toolName: string,
   deps: AdminDeps,
+  signInLink = false,
 ): Promise<void> {
   let name: unknown = toolName;
   let args: Record<string, unknown> | undefined;
@@ -2728,6 +2735,13 @@ async function handleToolCall(
   }
   if (typeof name !== "string" || !TOOL_NAME_SHAPE.test(name)) {
     json(res, 404, { error: "unknown tool" });
+    return;
+  }
+  // A link session carries an admin identity but no person behind it, so it must not write the
+  // access list (AII-2536) — the same boundary `handlePostAccess` enforces. Checked here, after
+  // the unwrap, so a wrapped call is refused exactly like a direct one.
+  if (signInLink && name === "add_access_entry") {
+    json(res, 403, { error: "A sign-in-link session cannot edit the access list" });
     return;
   }
   if (!deps.callTool) {
