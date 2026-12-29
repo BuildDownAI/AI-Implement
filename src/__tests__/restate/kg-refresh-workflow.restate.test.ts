@@ -334,6 +334,44 @@ describe("KgRefresh durable workflow", () => {
     expect(stardog.startImport).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["wait", "readEvents", "config"],
+    ["wait", "readEvents", "token"],
+    ["verify", "countTriples", "config"],
+    ["verify", "countTriples", "token"],
+  ] as const)("base %s ends at once when %s fails on configuration: %s", async (_step, method, failure) => {
+    const env = baseEnvFor("alwaysReplay");
+    const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
+    await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    const error = failure === "config" ? new StardogConfigError("Stardog import needs token mode")
+      : new Error("Stardog Run token is not set");
+    stardog[method].mockRejectedValue(error);
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
+      hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
+    } });
+    expect(outcome).toMatchObject({ ok: false, conclusion: "stardog-import-failed" });
+    expect(outcome.detail).toContain(error.message);
+    expect(outcome.detail).toContain("no good graph");
+    expect(stardog[method]).toHaveBeenCalledTimes(1);
+    expect(stardog.startImport).toHaveBeenCalledTimes(1);
+    expect(await readBaseline(env)).toEqual(prior);
+  });
+
+  it.each(["readEvents", "countTriples"] as const)("base %s retries another error and then passes", async method => {
+    const env = baseEnvFor("alwaysReplay");
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    stardog[method].mockRejectedValueOnce(new Error("transport error"));
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
+      hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
+    } });
+    expect(outcome.ok).toBe(true);
+    expect(stardog[method]).toHaveBeenCalledTimes(2);
+    expect(stardog.startImport).toHaveBeenCalledTimes(1);
+  });
+
   it.each(baseVariants.map(([label]) => label))("base refused guard cleans stale packages (%s)", async label => {
     const env = baseEnvFor(label);
     const triggerId = newTriggerId();

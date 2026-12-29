@@ -1037,16 +1037,25 @@ describe("Stardog password mode", () => {
   });
 
   it.each([
-    ["with no token", "", "Stardog Run token is not set"],
-    ["with a stored token", TOKEN, "Stardog import needs token mode"],
-  ])("does not answer done for a platform kit id, %s", async (_label, token, expected) => {
+    ["with no token", "", "Stardog Run token is not set", false],
+    ["with a stored token", TOKEN, "Stardog import needs token mode", true],
+  ])("does not answer done for a platform kit id, %s", async (_label, token, expected, isConfigError) => {
     const { modules } = await fixture();
     modules.kg.setStardogValues({ token });
     stubLogin();
     const fake = routes().install();
-    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("kit-1", "pub-1", { maxMs: 1000 }))
-      .rejects.toThrow(expected);
+    const error = await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("kit-1", "pub-1", { maxMs: 1000 })
+      .then(() => undefined, (err: unknown) => err);
+    expect(error).toMatchObject({ message: expected });
+    expect(error instanceof modules.client.StardogConfigError).toBe(isConfigError);
+    expect(modules.client.isStardogConfigFailure(error)).toBe(true);
     expect(fake.calls).toHaveLength(0);
+  });
+
+  it("does not take another error or a non-error value for a configuration failure", async () => {
+    const { modules } = await fixture();
+    expect(modules.client.isStardogConfigFailure(new Error("Stardog Run events request failed"))).toBe(false);
+    expect(modules.client.isStardogConfigFailure("Stardog Run token is not set")).toBe(false);
   });
 
   it.each([["a set", "builddown-kg"], ["an empty", ""]])("ready queries the target's database with %s stored database", async (_label, stored) => {

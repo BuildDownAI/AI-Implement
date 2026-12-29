@@ -1014,6 +1014,10 @@ Setting both intervals avoids the SDK's default ten-second cap. Restate owns the
 retries and restart recovery; the workflow has no polling loop or clock deadline.
 `stardog-verify` uses `maxRetryAttempts: 3` and compares a billed COUNT query with
 `expectedTriples`. Only then does `baseline` record the report's part counts.
+A configuration error ends `stardog-wait` and `stardog-verify` at once, with no
+retry: a missing Stardog Run token, an import that needs token mode
+(`stardog-wait` only) or, in password mode, a query address that is not a valid
+HTTPS URL. Each other error keeps the step's retry options.
 Failures end `stardog-import-failed` without changing the baseline. Only failures
 after `stardog-import` returns (wait or verify), and a failure after an accepted
 clear, include the warning that Stardog has no good graph until a new import
