@@ -92,7 +92,8 @@ The import has two paths. **Token mode** imports through the stored
 console), waits for the replayable SSE terminal event, and verifies the alias
 triple count. **Password mode** loads the package straight into the database
 with the Graph Store protocol: one `CLEAR SILENT ALL` update, then one `PUT` per
-`kit.yaml` entry, with no platform request and no event wait, and verifies with
+distinct graph (entries that share a graph travel in one request), with no
+platform request and no event wait, and verifies with
 the dataset `tag:stardog:api:context:all`. See
 [kg-architecture](kg-architecture.md) § The two Stardog import paths.
 
@@ -122,9 +123,10 @@ In password mode the orchestrator sends HTTP basic authentication to
 access token to sign in, and uses the dataset `tag:stardog:api:context:all`,
 whatever the graph name. The database is still the `kg_stardog_db` row. The kit
 import needs a person's API token, so password mode loads the package directly
-instead: one `CLEAR SILENT ALL`, then one `PUT` per `kit.yaml` entry to
-`<KG_STARDOG_ENDPOINT>/<database>?graph=<graph>`, with `data/cards.nt` loaded
-into `tag:builddown:kg:cards`. The database must hold this package only, because
+instead: one `CLEAR SILENT ALL`, then one `PUT` per distinct graph to
+`<KG_STARDOG_ENDPOINT>/<database>?graph=<graph>` — entries that share a graph
+travel in one request, because a `PUT` replaces the whole graph — with
+`data/cards.nt` loaded into `tag:builddown:kg:cards`. The database must hold this package only, because
 the clear removes everything in it. The sidecar start, source switch and graph
 count checks described below accept either a stored token or password mode.
 

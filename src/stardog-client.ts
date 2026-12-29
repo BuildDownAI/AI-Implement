@@ -10,8 +10,9 @@
  * An import has two paths. Token mode posts the package to the platform's kit
  * import and follows its events. Password mode, whose user has no API token,
  * loads the package straight into the database with the Graph Store protocol:
- * one `CLEAR SILENT ALL` update, then one `PUT` per `kit.yaml` entry, and no
- * request to the console or the platform.
+ * one `CLEAR SILENT ALL` update, then one `PUT` per distinct graph, and no
+ * request to the console or the platform. A `PUT` replaces a whole graph, so
+ * every `kit.yaml` entry that names the same graph travels in one request.
  */
 import { openAsBlob } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -81,7 +82,7 @@ export interface StardogClient {
    * without a target. Token mode ignores the target. Safe to repeat before starting an import.
    */
   ready(target?: StardogTarget): Promise<void>;
-  /** Token mode posts the package to the platform; password mode clears the database and `PUT`s each file. */
+  /** Token mode posts the package to the platform; password mode clears the database and `PUT`s each graph. */
   startImport(packageDir: string, files: string[], target: StardogTarget): Promise<{ kitId: string; publishId: string }>;
   /** Follows a platform import. A direct load's id answers `"done"` without a request, whatever the current mode. */
   readEvents(kitId: string, publishId: string, options: { maxMs: number }): Promise<StardogImportEvent>;
@@ -461,6 +462,13 @@ interface StardogLoadEntry {
   contentType: string;
 }
 
+/** One `PUT` of a direct load: every file that shares one effective graph, in list order. */
+interface StardogLoadGroup {
+  graph: string;
+  contentType: string;
+  files: string[];
+}
+
 /**
  * The entries a direct load sends, checked before any request. The token import skips an
  * entry it cannot use; a direct load has no kit to skip it, so it refuses instead.
@@ -491,6 +499,45 @@ async function loadEntries(packageDir: string): Promise<StardogLoadEntry[]> {
   return entries;
 }
 
+/**
+ * Groups the entries by effective graph. The Graph Store protocol's `PUT` replaces the
+ * whole graph rather than merging into it, so two entries that name the same graph must
+ * travel in one request: a second `PUT` would discard what the first loaded. The token
+ * import merges such entries, so a package with a shared graph stays valid here.
+ */
+function groupEntries(entries: StardogLoadEntry[]): StardogLoadGroup[] {
+  const groups: StardogLoadGroup[] = [];
+  for (const entry of entries) {
+    const group = groups.find(candidate => candidate.graph === entry.graph);
+    if (!group) {
+      groups.push({ graph: entry.graph, contentType: entry.contentType, files: [entry.file] });
+      continue;
+    }
+    if (group.contentType !== entry.contentType) {
+      throw new Error("Stardog Run import kit.yaml names one graph for files of two content types");
+    }
+    group.files.push(entry.file);
+  }
+  return groups;
+}
+
+/** True when nothing would be glued to the next file; an empty body has no partial line. */
+async function endsWithNewline(body: Blob): Promise<boolean> {
+  if (body.size === 0) return true;
+  return (await body.slice(body.size - 1).text()) === "\n";
+}
+
+/** One body for a graph's files; a newline separates them unless the earlier file already ends with one. */
+async function joinBodies(bodies: Blob[]): Promise<Blob> {
+  if (bodies.length === 1) return bodies[0];
+  const parts: BlobPart[] = [];
+  for (const [index, body] of bodies.entries()) {
+    if (index > 0 && !(await endsWithNewline(bodies[index - 1]))) parts.push("\n");
+    parts.push(body);
+  }
+  return new Blob(parts, { type: bodies[0].type });
+}
+
 /** One SPARQL update; Stardog may apply a clear whose answer is lost, so only a refusal means nothing changed. */
 async function clearGraphs(
   fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, update: string, timeoutMs: number,
@@ -513,48 +560,51 @@ async function clearGraphs(
   if (!response.ok) throw new Error(`Stardog Run clear answered HTTP ${response.status}`);
 }
 
-/** `PUT`s one package file into its graph; every failure after the accepted clear leaves no good graph. */
+/** `PUT`s one graph's files; every failure after the accepted clear leaves no good graph. */
 async function putGraph(
-  fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, entry: StardogLoadEntry, body: Blob,
+  fetchImpl: typeof fetch, endpoint: string, db: string, authorization: string, group: StardogLoadGroup, body: Blob,
   total: AbortSignal,
 ): Promise<void> {
+  const label = group.files.join(", ");
   if (total.aborted) throw new Error(`${DIRECT_LOAD_TIMED_OUT}${CLEARED_NO_GOOD_GRAPH}`);
   const own = AbortSignal.timeout(STARDOG_LOAD_TIMEOUT_MS);
   const signal = AbortSignal.any([own, total]);
   let response: Response;
   try {
-    response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}?graph=${encodeURIComponent(entry.graph)}`, {
+    response = await fetchImpl(`${endpoint}/${encodeURIComponent(db)}?graph=${encodeURIComponent(group.graph)}`, {
       method: "PUT",
-      headers: { Authorization: authorization, "Content-Type": entry.contentType },
+      headers: { Authorization: authorization, "Content-Type": group.contentType },
       body,
       signal,
     });
   } catch {
     // A fixed text: a transport error or an abort reason is upstream-supplied and may carry a header.
     if (total.aborted) throw new Error(`${DIRECT_LOAD_TIMED_OUT}${CLEARED_NO_GOOD_GRAPH}`);
-    if (signal.aborted) throw new Error(`Stardog load timed out after ${STARDOG_LOAD_TIMEOUT_MS} ms for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
-    throw new Error(`Stardog load request failed: transport error for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
+    if (signal.aborted) throw new Error(`Stardog load timed out after ${STARDOG_LOAD_TIMEOUT_MS} ms for ${label}${CLEARED_NO_GOOD_GRAPH}`);
+    throw new Error(`Stardog load request failed: transport error for ${label}${CLEARED_NO_GOOD_GRAPH}`);
   }
   // The body is deliberately not read into the error: an upstream echo could carry a credential.
   void response.body?.cancel().catch(() => {});
-  if (!response.ok) throw new Error(`Stardog load answered HTTP ${response.status} for ${entry.file}${CLEARED_NO_GOOD_GRAPH}`);
+  if (!response.ok) throw new Error(`Stardog load answered HTTP ${response.status} for ${label}${CLEARED_NO_GOOD_GRAPH}`);
 }
 
 /**
  * Loads the package straight into the database with the Graph Store protocol. The slot
  * database holds one package only, so the clear removes every graph a previous package
- * left; the clear and the `PUT`s together make a repeated step safe.
+ * left; the clear and the `PUT`s together make a repeated step safe. A `PUT` replaces a
+ * whole graph, so entries that share one travel together in a single request.
  */
 async function directImport(fetchImpl: typeof fetch, packageDir: string, target: StardogTarget) {
   const total = AbortSignal.timeout(STARDOG_DIRECT_LOAD_TOTAL_MS);
-  const entries = await loadEntries(packageDir);
+  const groups = groupEntries(await loadEntries(packageDir));
   // Open every body before the clear, so a missing file cannot leave a cleared database.
-  const bodies = await Promise.all(entries.map(entry => openAsBlob(join(packageDir, entry.file))));
+  const bodies = await Promise.all(groups.map(group =>
+    Promise.all(group.files.map(file => openAsBlob(join(packageDir, file))))));
   // Password sign-in makes no request and consumes no signal.
   const { authorization, endpoint } = await signIn(fetchImpl, new AbortController().signal);
   await clearGraphs(fetchImpl, endpoint, target.db, authorization, "CLEAR SILENT ALL", STARDOG_LOAD_TIMEOUT_MS, total);
-  for (const [index, entry] of entries.entries()) {
-    await putGraph(fetchImpl, endpoint, target.db, authorization, entry, bodies[index], total);
+  for (const [index, group] of groups.entries()) {
+    await putGraph(fetchImpl, endpoint, target.db, authorization, group, await joinBodies(bodies[index]), total);
   }
   return { kitId: STARDOG_DIRECT_IMPORT_ID, publishId: STARDOG_DIRECT_IMPORT_ID };
 }

@@ -917,7 +917,7 @@ describe("Stardog password mode", () => {
   }
 
   it.each([["with no token", ""], ["with a stored token", TOKEN]])(
-    "loads the package with one clear and one PUT per entry in list order, %s", async (_label, token) => {
+    "loads the package with one clear and one PUT per graph in list order, %s", async (_label, token) => {
       const { modules } = await fixture();
       modules.kg.setStardogValues({ token });
       stubLogin();
@@ -950,6 +950,39 @@ describe("Stardog password mode", () => {
       expect(puts.map(c => c.body)).toEqual(["ontology", "issues", "cards", "card-fields"]);
       // The kit's options are not applied: no request carries them.
       expect(fake.calls.map(c => `${c.body} ${JSON.stringify(Object.fromEntries(c.headers))}`).join("\n")).not.toContain("search.semantic");
+    });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])(
+    "loads every file of one graph in a single PUT, so no file replaces another, %s", async (_label, token) => {
+      const { modules } = await fixture();
+      modules.kg.setStardogValues({ token });
+      stubLogin();
+      const dir = testDir("stardog-password");
+      mkdirSync(join(dir, "data"), { recursive: true });
+      // Two tracker parts rolled into one graph, a shape the token import merges too.
+      writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [
+        { file: "data/issues.nt", graph: "https://kg.example/issues" },
+        { file: "data/again.nt", graph: "https://kg.example/issues" },
+        { file: "data/projects.nt", graph: "https://kg.example/projects" },
+      ] }));
+      // The first file has no final newline, so the joined body must add one between the files.
+      writeFileSync(join(dir, "data/issues.nt"), "<urn:a> <urn:b> <urn:c> .");
+      writeFileSync(join(dir, "data/again.nt"), "<urn:d> <urn:e> <urn:f> .");
+      writeFileSync(join(dir, "data/projects.nt"), "<urn:g> <urn:h> <urn:i> .\n");
+      const fake = directRoutes().install();
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(
+        dir, ["kit.yaml", "data/issues.nt", "data/again.nt", "data/projects.nt"], { db: "builddown-kg", graphName: "builddown-kg" },
+      );
+      expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+        "POST /builddown-kg/update", "PUT /builddown-kg", "PUT /builddown-kg",
+      ]);
+      const [, ...puts] = fake.calls;
+      expect(puts.map(c => c.url.searchParams.get("graph"))).toEqual(["https://kg.example/issues", "https://kg.example/projects"]);
+      expect(puts.map(c => c.headers.get("content-type"))).toEqual(["application/n-triples", "application/n-triples"]);
+      expect(puts.map(c => c.body)).toEqual([
+        "<urn:a> <urn:b> <urn:c> .\n<urn:d> <urn:e> <urn:f> .",
+        "<urn:g> <urn:h> <urn:i> .\n",
+      ]);
     });
 
   it.each([["with no token", ""], ["with a stored token", TOKEN]])("answers done for the events without a request, %s", async (_label, token) => {

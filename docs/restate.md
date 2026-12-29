@@ -989,13 +989,15 @@ reads and checks every `data` entry before any request — a `.nt` file's graph
 must be an `http(s)` IRI, `ontology.ttl` must name
 `tag:stardog:api:context:schema`, and any other or malformed entry fails the
 step — then sends one `CLEAR SILENT ALL` update to the same endpoint and
-database, then one `PUT` per entry in list order to
+database, then one `PUT` per distinct graph in first-appearance order to
 `?graph=<iri>`, with `application/n-triples` for `.nt` and `text/turtle` for the
-ontology; `data/cards.nt` loads into `tag:builddown:kg:cards`, the graph the
+ontology. Entries that name the same graph travel in one request, because a
+`PUT` replaces the whole graph and a second one would discard the first file;
+`data/cards.nt` loads into `tag:builddown:kg:cards`, the graph the
 control plane's semantic search option names. The whole load has one 12-minute
 total deadline, and each request stops at the earlier of that total and its own
 five minutes, started just before that request. A refused `PUT`, or one that
-passes its five minutes or fails in transport, names the file and ends with the
+passes its five minutes or fails in transport, names its file or files and ends with the
 warning that Stardog has no good graph, and never carries the response body.
 A load stopped by the total fails with `Stardog load timed out after 720000 ms in
 total`, which names no file and carries the same warning once the clear was
