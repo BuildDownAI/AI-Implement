@@ -91,6 +91,7 @@ import {
 } from "./managed-dispatch-auth.js";
 import { readChatGptPlanState, requestChatGptPlanRefresh } from "./restate/chatgpt-plan-account.js";
 import { PAIRING_OPERATOR, handlePairingUpload, latestPlanSequence, orchestratorHostId } from "./chatgpt-pairing.js";
+import { getChatGptPlanHelperPackage, handleChatGptPlanHelperDownload } from "./chatgpt-plan-helper-package.js";
 import { getAccountProfile } from "./agent-config-store.js";
 import { createModelSessionStore } from "./model-session-store.js";
 import { createModelSessionKeyProvider } from "./model-session-keys.js";
@@ -4283,6 +4284,13 @@ export function startServer(
           res.end(JSON.stringify({ error: "Internal server error" }));
         }
       });
+      return;
+    }
+
+    // ChatGPT plan helper download (AII-2620): `npx` cannot send a session, so it sits before the admin gate. It
+    // serves fixed bytes and reads no request data except the path.
+    if (pathname.startsWith("/downloads/") && req.method === "GET") {
+      handleChatGptPlanHelperDownload(pathname, res, getChatGptPlanHelperPackage());
       return;
     }
 

@@ -539,7 +539,7 @@ export const modelsAndProvidersScript = `(function () {
     if (mpPairing.code) {
       add('div', 'Shown once. Paste the code when the command asks for it; it works once for the next 15 minutes and is not stored in readable form.', 'text-tertiary');
       add('div', mpPairing.code, 'mono');
-      add('div', 'Run on the laptop, from a repo checkout after npm run build:', 'text-tertiary');
+      add('div', 'Run on a computer that has Node:', 'text-tertiary');
       add('div', mpPairing.command, 'mono');
     }
     if (mpPairing.status) add('div', 'Status: ' + mpPairing.status, 'text-tertiary');

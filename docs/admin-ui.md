@@ -231,12 +231,12 @@ The roles, the grant table, the reasons a page is ineligible, and the "user-role
 
 ### Where the routes are served
 
-`handleRequest` in `startServer` (`src/index.ts`) checks its routes in order and returns at the first match. Several paths are matched before the admin gate, each with its own authentication: the runner-facing model-auth, token and callback routes (`/runner/model-auth/*`, `/api/token`, `/api/runner/*`, `/api/status`, `/api/step-report`), `/api/github/webhook`, the MCP sign-in and `.well-known` routes, the SSO routes under `/api/auth/` (mounted before the gate so they work when `ADMIN_ACCESS_CODE` is unset), and `POST /api/chatgpt-pairing/upload`. The Restate UI proxy comes next. Everything else that is `/admin` or starts with `/api/` reaches the gate, then `handleAdminRequest`.
+`handleRequest` in `startServer` (`src/index.ts`) checks its routes in order and returns at the first match. Several paths are matched before the admin gate: the runner-facing model-auth, token and callback routes (`/runner/model-auth/*`, `/api/token`, `/api/runner/*`, `/api/status`, `/api/step-report`), `/api/github/webhook`, the MCP sign-in and `.well-known` routes, the SSO routes under `/api/auth/` (mounted before the gate so they work when `ADMIN_ACCESS_CODE` is unset), `POST /api/chatgpt-pairing/upload`, and `GET /downloads/<fileName>`. Most carry their own authentication; the pairing upload is authenticated by its single-use code alone, and the helper download is public, because `npx` cannot send a session. The download serves fixed bytes that hold no secret. The Restate UI proxy comes next. Everything else that is `/admin` or starts with `/api/` reaches the gate, then `handleAdminRequest`.
 
 ```mermaid
 flowchart TD
-    R["Request<br/>(handleRequest, src/index.ts)"] --> E{"Matched by an earlier route?<br/>health, runner model-auth and callbacks,<br/>GitHub webhook, /mcp and its sign-in,<br/>/api/auth/*, pairing upload"}
-    E -- yes --> E1["Served under that route's own authentication"]
+    R["Request<br/>(handleRequest, src/index.ts)"] --> E{"Matched by an earlier route?<br/>health, runner model-auth and callbacks,<br/>GitHub webhook, /mcp and its sign-in,<br/>/api/auth/*, pairing upload, helper download"}
+    E -- yes --> E1["Served under that route's own rule<br/>(an authentication where it has one;<br/>the helper download is public)"]
     E -- no --> U{"Restate UI path?<br/>(handleRestateUiRequest)"}
     U -- yes --> U1["Admin-only proxy (ADR 040)"]
     U -- no --> P{"/admin, or a path<br/>starting with /api/?"}

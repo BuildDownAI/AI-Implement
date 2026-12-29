@@ -72,6 +72,9 @@ describe("models-and-providers page", () => {
     expect(modelsAndProvidersScript).toContain("/chatgpt-pairing");
     expect(modelsAndProvidersScript).toMatch(/a\.authMode === 'codex-subscription' && a\.profileStatus === 'active' && mpCanEdit\(\)/);
     expect(modelsAndProvidersHtml).toContain('id="mp-pairing"');
+    // The command is an npx one that needs only Node, so the old checkout instruction is gone.
+    expect(modelsAndProvidersScript).toContain("Run on a computer that has Node:");
+    expect(modelsAndProvidersScript).not.toContain("Run on the laptop, from a repo checkout after npm run build:");
     // The code renders as text content into its own element, never into the account rows or storage.
     expect(modelsAndProvidersScript).toContain("let mpPairing = null");
     expect(modelsAndProvidersScript).not.toMatch(/(localStorage|sessionStorage)/);
