@@ -3,7 +3,8 @@ import type { AddonLoadResult, AddonManifest, LoadAddonsOptions } from "../../..
 import type { AddonRecord, AddonState } from "../../../addon-record.js";
 
 /**
- * The result the loader gives for a manifest that loads, built as startup's loader builds it: each tool it declares with `buildAddonTool`, and its services, when it declares any, with `buildEndpointHandler`.
+ * The result the loader gives for a manifest that loads, built as startup's loader builds it: each tool it declares with `buildAddonTool`, and its services, when it declares any, with `buildEndpointHandler`, beside their names.
+ * The services are built and named from copies, each name read once, as the loader's parse copies them, so a getter on the manifest answers its later reads alone.
  * A manifest that declares tools needs `buildAddonTool`, which a test passes from the tools module, and one that declares services needs `buildEndpointHandler`.
  */
 export function loadedAddon(manifest: AddonManifest, builders: Pick<LoadAddonsOptions, "buildAddonTool" | "buildEndpointHandler"> = {}): Extract<AddonLoadResult, { state: "loaded" }> {
@@ -14,7 +15,8 @@ export function loadedAddon(manifest: AddonManifest, builders: Pick<LoadAddonsOp
   const services = manifest.services ?? [];
   if (services.length === 0) return { name: manifest.name, state: "loaded", manifest, toolHandlers };
   if (builders.buildEndpointHandler === undefined) throw new Error(`loadedAddon: ${manifest.name} declares services, so it needs an endpoint builder`);
-  return { name: manifest.name, state: "loaded", manifest, toolHandlers, endpointHandler: builders.buildEndpointHandler(services) };
+  const copies = services.map((service) => ({ ...(service as { name: string }) }));
+  return { name: manifest.name, state: "loaded", manifest, toolHandlers, endpointHandler: builders.buildEndpointHandler(copies), serviceNames: copies.map((copy) => copy.name) };
 }
 
 /** When a seeded row was first and last seen, and when an admin's action changed it. */

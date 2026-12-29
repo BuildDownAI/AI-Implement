@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as restate from "@restatedev/restate-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ADDON_IMPORT_TIME_LIMIT_MS, loadAddons, type AddonLoadResult } from "../addon-loader.js";
+import { ADDON_IMPORT_TIME_LIMIT_MS, addonTableName, loadAddons, type AddonLoadResult } from "../addon-loader.js";
 import { createRestateEndpointHandler } from "../restate/endpoint.js";
 import { TOOL_NAME_SHAPE } from "../mcp.js";
 import { makeAddonManifest } from "./helpers/builders.js";
@@ -697,20 +697,24 @@ describe("an add-on's services", () => {
     const buildEndpointHandler = vi.fn((_services: readonly unknown[]): unknown => endpointHandler);
 
     expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler })).toEqual([
-      { name: "release", state: "loaded", manifest: release, toolHandlers: {}, endpointHandler },
+      { name: "release", state: "loaded", manifest: release, toolHandlers: {}, endpointHandler, serviceNames: ["addonReleaseGate", "addonReleaseNotes"] },
     ]);
     expect(buildEndpointHandler).toHaveBeenCalledTimes(1);
     expect(buildEndpointHandler.mock.calls[0][0]).toEqual(services);
   });
 
-  it("builds each service under the name its rule checked, even when a getter would answer another name on a second read", async () => {
+  it("builds and names each service under the name its rule checked, even when a getter would answer another name on a later read", async () => {
     let reads = 0;
     const shifting = { ...gate("addonReleaseGate"), get name(): string { reads += 1; return reads === 1 ? "addonReleaseGate" : "addonOtherGate"; } };
     const release = manifest("release", { services: [shifting] });
     const buildEndpointHandler = vi.fn(realBuild);
 
-    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler })).toMatchObject([{ name: "release", state: "loaded", endpointHandler: expect.any(Function) }]);
+    const [result] = await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler });
+
+    expect(result).toMatchObject({ name: "release", state: "loaded", endpointHandler: expect.any(Function), serviceNames: ["addonReleaseGate"] });
     expect((buildEndpointHandler.mock.calls[0][0][0] as { name: string }).name).toBe("addonReleaseGate");
+    // The manifest keeps the object as declared, so a later read of it answers the other name, which is why the record reads `serviceNames`.
+    expect(result.state === "loaded" && (result.manifest.services?.[0] as { name: string }).name).toBe("addonOtherGate");
   });
 
   it("builds no endpoint for an add-on whose tools conflict, since it builds only once every check has passed", async () => {
@@ -722,6 +726,157 @@ describe("an add-on's services", () => {
       state: "failed",
       code: "tool-conflict",
       error: "tools.release_status: is a name the tool doors already answer",
+      id: release.id,
+    }]);
+    expect(buildEndpointHandler).not.toHaveBeenCalled();
+  });
+});
+
+describe("an add-on's tables", () => {
+  const options = { orchestratorVersion: VERSION, isReservedToolName: () => false, buildAddonTool: standInBuild, buildEndpointHandler: realBuild };
+  const RELEASE_ID = "3f9a2c1e-9b7d-4e2a-8c1f-0d3b5a7e9c2f";
+  const RELEASE_HEX = "3f9a2c1e9b7d4e2a8c1f0d3b5a7e9c2f";
+  const OTHER_ID = "8b1c4d2e-6f7a-4b3c-9d0e-1f2a3b4c5d6e";
+  /** The release add-on's manifest, with the fixed id its table names carry. */
+  const releaseManifest = (overrides: Record<string, unknown> = {}): Record<string, unknown> => manifest("release", { id: RELEASE_ID, ...overrides });
+  const table = (name: string): string => addonTableName(RELEASE_ID, name);
+  const rule = `is not named addon_${RELEASE_HEX}_ followed by lowercase letters, digits and underscores, as addonTableName builds it`;
+
+  it("names a table addon_, then its add-on's id without the hyphens, then the table", () => {
+    expect(addonTableName(RELEASE_ID, "settings")).toBe("addon_3f9a2c1e9b7d4e2a8c1f0d3b5a7e9c2f_settings");
+  });
+
+  it("loads a manifest with no tables field, or an empty record, as before", async () => {
+    const none = manifest("none");
+    const empty = manifest("empty", { tables: {} });
+
+    expect(await loadAddons({ ...options, ...rootOf({ empty, none }) })).toEqual([
+      { name: "empty", state: "loaded", manifest: empty, toolHandlers: {} },
+      { name: "none", state: "loaded", manifest: none, toolHandlers: {} },
+    ]);
+  });
+
+  it("loads valid tables, and runs none of their inits", async () => {
+    const settings = vi.fn();
+    const record = vi.fn();
+    const release = releaseManifest({ tables: { [table("settings")]: settings, [table("record_2")]: record, [table("_x")]: record } });
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }) })).toEqual([{ name: "release", state: "loaded", manifest: release, toolHandlers: {} }]);
+    expect(settings).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it("fails each table whose name breaks the rule as invalid-manifest, naming the table, with the add-on's id, a table named by the add-on's name or by its id as written among them", async () => {
+    const misnamed = [
+      "release_settings",
+      "addon_release_settings",
+      `addon_${RELEASE_ID}_settings`,
+      `addon_${RELEASE_HEX}`,
+      `addon_${RELEASE_HEX}_`,
+      `addon_${RELEASE_HEX}0_settings`,
+      `addon_${RELEASE_HEX.toUpperCase()}_settings`,
+      `addon_${RELEASE_HEX}_Settings`,
+      `addon_${RELEASE_HEX}_set-tings`,
+      `Addon_${RELEASE_HEX}_settings`,
+      `my_addon_${RELEASE_HEX}_settings`,
+    ];
+    const release = releaseManifest({ tables: Object.fromEntries(misnamed.map((name) => [name, () => {}])) });
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }) })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: misnamed.map((name) => `tables.${name}: ${rule}`).join("; "),
+      id: RELEASE_ID,
+    }]);
+  });
+
+  it("names a table only by its own add-on's id, so one add-on cannot declare another's table", async () => {
+    const other = manifest("other", { id: OTHER_ID, tables: { [addonTableName(OTHER_ID, "settings")]: () => {}, [table("settings")]: () => {} } });
+    const release = releaseManifest({ tables: { [table("settings")]: () => {} } });
+
+    const [otherResult, releaseResult] = await loadAddons({ ...options, ...rootOf({ other, release }) });
+
+    expect(otherResult).toEqual({
+      name: "other",
+      state: "failed",
+      code: "invalid-manifest",
+      error: `tables.${table("settings")}: is not named addon_8b1c4d2e6f7a4b3c9d0e1f2a3b4c5d6e_ followed by lowercase letters, digits and underscores, as addonTableName builds it`,
+      id: OTHER_ID,
+    });
+    expect(releaseResult).toMatchObject({ name: "release", state: "loaded" });
+  });
+
+  it("loads the same table name under a renamed add-on, since the rule reads only the add-on's id", async () => {
+    const tables = { [table("settings")]: () => {} };
+
+    expect(await loadAddons({ ...options, ...rootOf({ release: releaseManifest({ tables }) }) })).toMatchObject([{ name: "release", state: "loaded" }]);
+    expect(await loadAddons({ ...options, ...rootOf({ releases: manifest("releases", { id: RELEASE_ID, tables }) }) })).toMatchObject([{ name: "releases", state: "loaded" }]);
+  });
+
+  it("fails each table whose init is not a function as invalid-manifest, naming the table, with the add-on's id", async () => {
+    const release = releaseManifest({ tables: { [table("a")]: `CREATE TABLE ${table("a")} (id TEXT)`, [table("b")]: null, [table("c")]: {}, [table("d")]: () => {} } });
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }) })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: ["a", "b", "c"].map((name) => `tables.${table(name)}: must be the table's init function`).join("; "),
+      id: RELEASE_ID,
+    }]);
+  });
+
+  it("fails a table whose init throws when it is read as import-failed, as any manifest field that throws before the manifest is read, and loads the add-on beside it", async () => {
+    // The manifest's own parse reads each init, so the throw comes before the id is known.
+    const broken = manifest("broken", { tables: { get addon_broken_settings(): () => void { throw new Error("the init could not be found"); } } });
+    const release = releaseManifest({ tables: { [table("settings")]: () => {} } });
+
+    expect(await loadAddons({ ...options, ...rootOf({ broken, release }) })).toEqual([
+      { name: "broken", state: "failed", code: "import-failed", error: "the init could not be found" },
+      { name: "release", state: "loaded", manifest: release, toolHandlers: {} },
+    ]);
+  });
+
+  it("keeps each init the manifest's own parse read, even when a getter would answer another on a second read", async () => {
+    const first = (): void => {};
+    let reads = 0;
+    const tables = { get [table("settings")](): () => void { reads += 1; return reads === 1 ? first : () => {}; } };
+
+    const [result] = await loadAddons({ ...options, ...rootOf({ release: releaseManifest({ tables }) }) });
+
+    expect(result.state === "loaded" && result.manifest.tables?.[table("settings")]).toBe(first);
+    expect(reads).toBe(1);
+  });
+
+  it("reports the faults of its tools, services and tables together, in one load, before any tool conflict", async () => {
+    const release = releaseManifest({
+      tools: { other_status: { options: { description: "d" }, handler: async () => ({ content: [] }) } },
+      services: [gate("releaseGate")],
+      tables: { release_settings: () => {} },
+    });
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), isReservedToolName: () => true })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: [
+        "tools.other_status: is not named release_ followed by lowercase letters, digits and underscores",
+        'services.0.name: "releaseGate" is not named addonRelease followed by an upper case letter, then letters and digits',
+        `tables.release_settings: ${rule}`,
+      ].join("; "),
+      id: release.id,
+    }]);
+  });
+
+  it("builds no endpoint for an add-on whose tables break the rule, since it builds only once every check has passed", async () => {
+    const release = releaseManifest({ services: [gate("addonReleaseGate")], tables: { release_settings: () => {} } });
+    const buildEndpointHandler = vi.fn(realBuild);
+
+    expect(await loadAddons({ ...options, ...rootOf({ release }), buildEndpointHandler })).toEqual([{
+      name: "release",
+      state: "failed",
+      code: "invalid-manifest",
+      error: `tables.release_settings: ${rule}`,
       id: release.id,
     }]);
     expect(buildEndpointHandler).not.toHaveBeenCalled();
