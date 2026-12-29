@@ -300,13 +300,39 @@ describe("initAddonTables", () => {
     expect(owned()).toEqual([]);
   });
 
-  it("records the service names the loader checked, not what the manifest's services answer on a later read", () => {
+  it("records the service names the real loader checked, not what the manifest's services answer on a later read", async () => {
     let reads = 0;
     const gate = restate.object({ name: "addonReleaseGate", handlers: { get: async () => "ok" } });
     const shifting = { ...gate, get name(): string { reads += 1; return reads === 1 ? "addonReleaseGate" : "addonOtherGate"; } };
+    const root = testDir("addons");
+    mkdirSync(join(root, "release"));
+    writeFileSync(join(root, "release", "addon.ts"), "export default {};\n");
+    const manifest = makeAddonManifest({ id: ID, name: "release", services: [shifting] });
 
-    expect(record.initAddonTables(addon({}, [shifting]), NOW)).toBeNull();
+    // The entry is imported as the manifest itself, since a getter is something JSON cannot carry, while the loader's checks all run.
+    const [loaded] = await loadAddons({ root, orchestratorVersion: "2.0.1", importFn: async () => ({ default: manifest }), buildEndpointHandler: () => function endpointHandler() {} });
+    if (loaded?.state !== "loaded") throw new Error(`the add-on did not load: ${JSON.stringify(loaded)}`);
+    expect(record.initAddonTables(loaded, NOW)).toBeNull();
     expect(owned()).toEqual([{ addon_id: ID, kind: "restate-service", name: "addonReleaseGate", created_at: NOW }]);
+  });
+
+  it("records the services of an add-on whose manifest has no tables field", () => {
+    const gate = restate.object({ name: "addonReleaseGate", handlers: { get: async () => "ok" } });
+    const release = loadedAddon(makeAddonManifest({ id: ID, name: "release", services: [gate] }), { buildEndpointHandler: () => function endpointHandler() {} });
+
+    expect(record.initAddonTables(release, NOW)).toBeNull();
+    expect(owned()).toEqual([{ addon_id: ID, kind: "restate-service", name: "addonReleaseGate", created_at: NOW }]);
+  });
+
+  it("records every service an add-on declares", () => {
+    const gate = restate.object({ name: "addonReleaseGate", handlers: { get: async () => "ok" } });
+    const queue = restate.object({ name: "addonReleaseQueue", handlers: { get: async () => "ok" } });
+
+    expect(record.initAddonTables(addon({}, [gate, queue]), NOW)).toBeNull();
+    expect(owned()).toEqual([
+      { addon_id: ID, kind: "restate-service", name: "addonReleaseGate", created_at: NOW },
+      { addon_id: ID, kind: "restate-service", name: "addonReleaseQueue", created_at: NOW },
+    ]);
   });
 
   it("rolls back an init that throws after it creates a table, naming the table and the error", () => {
@@ -368,19 +394,40 @@ describe("initAddonTables", () => {
       `index ${table("by_id")} on table host_notes: an init created it on a table the add-on does not own`,
       "table host_marks: an init dropped it, and the add-on does not own it",
       "table host_notes: an init changed it, and the add-on does not own it",
-      `trigger ${table("watch")} on table host_notes: an init created it on a table the add-on does not own`,
+      `trigger ${table("watch")} on table host_notes: an init created it, and an add-on may not create a trigger`,
     ]);
     expect(schema()).toEqual(before);
     expect(owned()).toEqual([]);
   });
 
-  it("lets a later run change its own table and add an index and a trigger on it named with its prefix, keeping each owned row's first time", () => {
+  it("rolls back an index it owned that a later run recreates under its name on a table it does not own", () => {
+    dedup.getDb().exec("CREATE TABLE host_notes (id TEXT)");
+    expect(record.initAddonTables(addon({ [table("settings")]: init(create(table("settings")), `CREATE INDEX IF NOT EXISTS ${table("by_id")} ON ${table("settings")} (id)`) }), NOW)).toBeNull();
+    const before = schema();
+    const moved = addon({
+      [table("settings")]: init(`DROP INDEX ${table("by_id")}`, `CREATE UNIQUE INDEX ${table("by_id")} ON host_notes (id)`),
+    });
+
+    expect(record.initAddonTables(moved, LATER)).toBe(`index ${table("by_id")} on table host_notes: an init created it on a table the add-on does not own`);
+    expect(schema()).toEqual(before);
+  });
+
+  it("rolls back an init that drops a table carrying its prefix that the manifest no longer declares", () => {
+    // As an earlier version of the add-on would have left it.
+    dedup.getDb().exec(`CREATE TABLE ${table("old")} (id TEXT)`);
+    const before = schema();
+    const release = addon({ [table("settings")]: init(create(table("settings")), `DROP TABLE ${table("old")}`) });
+
+    expect(record.initAddonTables(release, NOW)).toBe(`table old (${table("old")}): an init dropped it, and the add-on does not own it`);
+    expect(schema()).toEqual(before);
+  });
+
+  it("lets a later run change its own table and add an index on it named with its prefix, keeping each owned row's first time", () => {
     expect(record.initAddonTables(addon({ [table("settings")]: init(create(table("settings"))) }), NOW)).toBeNull();
     const upgraded = addon({
       [table("settings")]: init(
         `ALTER TABLE ${table("settings")} ADD COLUMN note TEXT`,
         `CREATE INDEX IF NOT EXISTS ${table("settings_by_note")} ON ${table("settings")} (note)`,
-        `CREATE TRIGGER IF NOT EXISTS ${table("settings_watch")} AFTER INSERT ON ${table("settings")} BEGIN SELECT 1; END`,
       ),
     });
 
@@ -388,18 +435,16 @@ describe("initAddonTables", () => {
     expect(schema().filter((object) => object.type !== "table" && object.tableName === table("settings")).map(({ type, name }) => `${type} ${name}`)).toEqual([
       `index ${table("settings_by_note")}`,
       `index sqlite_autoindex_${table("settings")}_1`,
-      `trigger ${table("settings_watch")}`,
     ]);
     expect(owned()).toEqual([{ addon_id: ID, kind: "table", name: table("settings"), created_at: NOW }]);
   });
 
-  it("rolls back an index or a trigger on its own table whose name is not one its tables could have, the bare prefix and a quoted name included", () => {
+  it("rolls back an index on its own table whose name is not one its tables could have, the bare prefix and a quoted name included", () => {
     const before = schema();
     const release = addon({
       [table("settings")]: init(
         create(table("settings")),
         `CREATE INDEX settings_by_id ON ${table("settings")} (id)`,
-        `CREATE TRIGGER settings_watch AFTER INSERT ON ${table("settings")} BEGIN SELECT 1; END`,
         `CREATE INDEX ${PREFIX} ON ${table("settings")} (id)`,
         `CREATE INDEX "${PREFIX}Bad-Name" ON ${table("settings")} (id)`,
       ),
@@ -410,9 +455,130 @@ describe("initAddonTables", () => {
       `index ${PREFIX} on table settings (${table("settings")}): ${rule}`,
       `index ${PREFIX}Bad-Name on table settings (${table("settings")}): ${rule}`,
       `index settings_by_id on table settings (${table("settings")}): ${rule}`,
-      `trigger settings_watch on table settings (${table("settings")}): ${rule}`,
     ]);
     expect(schema()).toEqual(before);
+  });
+
+  it("rolls back a trigger, even one on its own table named with its prefix", () => {
+    const before = schema();
+    const release = addon({
+      [table("settings")]: init(create(table("settings")), `CREATE TRIGGER ${table("settings_watch")} AFTER INSERT ON ${table("settings")} BEGIN SELECT 1; END`),
+    });
+
+    expect(record.initAddonTables(release, NOW)).toBe(`trigger ${table("settings_watch")} on table settings (${table("settings")}): an init created it, and an add-on may not create a trigger`);
+    expect(schema()).toEqual(before);
+  });
+
+  it("rolls back a table that references a table the add-on does not own, so the core's writes to that table go on as before", () => {
+    const before = schema();
+    const release = addon({ [table("settings")]: init(create(table("settings"), "id TEXT PRIMARY KEY, addon_name TEXT REFERENCES addons(name)")) });
+
+    expect(record.initAddonTables(release, NOW)).toBe(`table settings (${table("settings")}): it references addons, and a table may reference only its add-on's own tables`);
+    expect(schema()).toEqual(before);
+    // A reference to the record's names, which are not unique, would fail the record's own write at the next start.
+    expect(() => record.recordFoundAddons([], LATER)).not.toThrow();
+  });
+
+  it("lets a table reference another of its add-on's own tables, by its name in any case", () => {
+    const release = addon({
+      [table("releases")]: init(create(table("releases"))),
+      [table("settings")]: init(create(table("settings"), `id TEXT PRIMARY KEY, release_id TEXT REFERENCES ${table("releases").toUpperCase()}(id)`)),
+    });
+
+    expect(record.initAddonTables(release, NOW)).toBeNull();
+  });
+
+  it("answers for rows that break a deferred foreign key, which SQLite would refuse only at the commit, rather than throwing", () => {
+    const before = schema();
+    const release = addon({
+      [table("settings")]: init(
+        create(table("settings"), `id INTEGER PRIMARY KEY, parent INTEGER REFERENCES ${table("settings")}(id) DEFERRABLE INITIALLY DEFERRED`),
+        `INSERT INTO ${table("settings")} (id, parent) VALUES (1, 99)`,
+      ),
+    });
+
+    expect(record.initAddonTables(release, NOW)).toBe(`table settings (${table("settings")}): 1 of its rows break a foreign key`);
+    expect(schema()).toEqual(before);
+  });
+
+  it("checks the rows of a table an earlier run created, not only a new one's", () => {
+    const settings = (statements: string[]) => addon({
+      [table("settings")]: init(create(table("settings"), `id INTEGER PRIMARY KEY, parent INTEGER REFERENCES ${table("settings")}(id) DEFERRABLE INITIALLY DEFERRED`), ...statements),
+    });
+    expect(record.initAddonTables(settings([]), NOW)).toBeNull();
+
+    expect(record.initAddonTables(settings([`INSERT INTO ${table("settings")} (id, parent) VALUES (1, 99)`]), LATER)).toBe(`table settings (${table("settings")}): 1 of its rows break a foreign key`);
+  });
+
+  it("answers for a commit SQLite refuses for a foreign key, as a rebuild of a table a deferred key references meets, rather than throwing", () => {
+    const release = (rebuild: boolean) => addon({
+      [table("releases")]: rebuild
+        ? init(
+          `CREATE TABLE ${table("releases_new")} (id INTEGER PRIMARY KEY, note TEXT)`,
+          `INSERT INTO ${table("releases_new")} (id) SELECT id FROM ${table("releases")}`,
+          `DROP TABLE ${table("releases")}`,
+          `ALTER TABLE ${table("releases_new")} RENAME TO ${table("releases")}`,
+        )
+        : init(create(table("releases"), "id INTEGER PRIMARY KEY"), `INSERT OR IGNORE INTO ${table("releases")} (id) VALUES (1)`),
+      [table("settings")]: init(
+        create(table("settings"), `id INTEGER PRIMARY KEY, release_id INTEGER REFERENCES ${table("releases")}(id) DEFERRABLE INITIALLY DEFERRED`),
+        `INSERT OR IGNORE INTO ${table("settings")} (id, release_id) VALUES (1, 1)`,
+      ),
+    });
+    expect(record.initAddonTables(release(false), NOW)).toBeNull();
+    const before = schema();
+
+    // SQLite refuses this commit, though the rebuild puts every row back and no row breaks a foreign key.
+    expect(record.initAddonTables(release(true), LATER)).toBe("SQLite refused the commit of its tables, since a foreign key is broken (FOREIGN KEY constraint failed)");
+    expect(schema()).toEqual(before);
+  });
+
+  it("checks the declared table's foreign keys, not those of a temporary table an init leaves beside it under its name", () => {
+    const release = addon({
+      [table("settings")]: init(
+        `CREATE TEMP TABLE ${table("settings")} (id TEXT)`,
+        `CREATE TABLE main.${table("settings")} (id TEXT PRIMARY KEY, addon_name TEXT REFERENCES addons(name))`,
+      ),
+    });
+
+    expect(record.initAddonTables(release, NOW)?.split("; ").sort()).toEqual([
+      `table settings (${table("settings")}): it references addons, and a table may reference only its add-on's own tables`,
+      `temporary table settings (${table("settings")}): an init left it, and an init may leave no temporary object`,
+    ]);
+  });
+
+  it("answers for an init that leaves a temporary table named as a pragma's table-valued form, rather than throwing", () => {
+    const release = addon({ [table("settings")]: init(create(table("settings")), "CREATE TEMP TABLE pragma_foreign_key_list (x)") });
+
+    expect(record.initAddonTables(release, NOW)).toBe("temporary table pragma_foreign_key_list: an init left it, and an init may leave no temporary object");
+    expect(temporaryNames()).toEqual([]);
+  });
+
+  it("rolls back a reference SQLite cannot resolve, though a letter outside ASCII would lower-case to one of its tables' names", () => {
+    const kelvin = `${PREFIX}\u212Aeys`;
+    const release = addon({
+      [table("keys")]: init(create(table("keys"))),
+      [table("settings")]: init(create(table("settings"), `id TEXT PRIMARY KEY, key_id TEXT REFERENCES ${kelvin}(id)`)),
+    });
+
+    expect(record.initAddonTables(release, NOW)).toBe(`table settings (${table("settings")}): it references ${kelvin}, and a table may reference only its add-on's own tables`);
+  });
+
+  it("answers for a table whose foreign key cannot be checked, rather than throwing", () => {
+    const release = addon({
+      [table("releases")]: init(create(table("releases"), "id TEXT PRIMARY KEY, version TEXT")),
+      [table("settings")]: init(create(table("settings"), `id TEXT PRIMARY KEY, version TEXT REFERENCES ${table("releases")}(version)`)),
+    });
+
+    expect(record.initAddonTables(release, NOW)).toMatch(new RegExp(`^table settings \\(${table("settings")}\\): its foreign keys cannot be checked \\(foreign key mismatch`));
+  });
+
+  it("lets an init run a transaction of its own inside the one its tables are created in", () => {
+    const release = addon({
+      [table("settings")]: () => { dedup.getDb().transaction(() => { init(create(table("settings")))(); })(); },
+    });
+
+    expect(record.initAddonTables(release, NOW)).toBeNull();
   });
 
   it("stops at the first init that fails, so a later one never runs", () => {
@@ -427,14 +593,62 @@ describe("initAddonTables", () => {
   });
 
   it.each([
-    ["commits", "COMMIT"],
-    ["rolls back", "ROLLBACK"],
-  ])("answers for an init that %s the transaction itself, rather than throwing, and records nothing", (_how, statement) => {
+    ["commits the transaction", "COMMIT"],
+    ["rolls the transaction back", "ROLLBACK"],
+    ["commits the transaction and begins another", "COMMIT; BEGIN"],
+    ["commits the transaction, begins another and takes a savepoint by the guard's old name", "COMMIT; BEGIN; SAVEPOINT addon_table_init"],
+  ])("answers for an init that %s, rather than throwing, and records nothing", (_how, statement) => {
     const release = addon({ [table("settings")]: init(create(table("settings")), statement) });
 
     expect(record.initAddonTables(release, NOW)).toBe(`table settings (${table("settings")}): its init ended the transaction, so what it ran after that is outside the check`);
     expect(dedup.getDb().inTransaction).toBe(false);
     expect(owned()).toEqual([]);
+  });
+
+  it("handles the rejection of an async init that ended the transaction before its first wait", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const release = addon({
+        [table("settings")]: async () => {
+          init(create(table("settings")), "ROLLBACK")();
+          throw new Error("the init failed after it rolled back");
+        },
+      });
+
+      expect(record.initAddonTables(release, NOW)).toBe(`table settings (${table("settings")}): its init ended the transaction, so what it ran after that is outside the check`);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
+  });
+
+  it("handles the rejection of a native promise whose then cannot be read a second time, rather than throwing", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    try {
+      const release = addon({
+        [table("settings")]: () => {
+          const rejected = Promise.reject(new Error("the init's later step failed"));
+          let reads = 0;
+          Object.defineProperty(rejected, "then", {
+            get(): unknown {
+              reads += 1;
+              if (reads === 1) return Promise.prototype.then;
+              throw new Error("then was read a second time");
+            },
+          });
+          return rejected;
+        },
+      });
+
+      expect(record.initAddonTables(release, NOW)).toBe(`table settings (${table("settings")}): its init returned a promise, and an init must finish before it returns`);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off("unhandledRejection", unhandled);
+    }
   });
 
   it("answers for an init that returns a value whose then cannot be read, rather than throwing", () => {

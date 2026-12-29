@@ -155,7 +155,7 @@ export function addonTableName(addonId: string, table: string): string {
   return `${addonTablePrefix(addonId)}${table}`;
 }
 
-/** What every name an add-on gives its schema matches: its table prefix, then lowercase letters, digits and underscores, as `addonTableName` builds it. The add-on record holds an init's indexes and triggers to it too. */
+/** What every name an add-on gives its schema matches: its table prefix, then lowercase letters, digits and underscores, as `addonTableName` builds it. The add-on record holds an init's indexes to it too. */
 export function addonTableNamePattern(addonId: string): RegExp {
   return new RegExp(`^${addonTablePrefix(addonId)}[a-z0-9_]+$`);
 }
