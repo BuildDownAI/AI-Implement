@@ -82,6 +82,7 @@ import type { AgentReadiness, AgentRunRequest } from "./agent-run-preparation.js
 import { getCredentialStatus, isOpenRouterAdoptedRef, MODEL_ACCOUNT_REF_PATTERN, OPENROUTER_ADOPTED_KEY_REMOVAL_REFUSED, OPENROUTER_ADOPTED_REF_RESERVED, type ModelCredentialDeps } from "./model-credentials.js";
 import { createModelProtectedSecrets, type ProtectedSecretFailure } from "./model-protected-secrets.js";
 import { mintPairingCode, readPairingStatus, PAIRING_OPERATOR } from "./chatgpt-pairing.js";
+import { getChatGptPlanHelperPackage, type ChatGptPlanHelperPackage } from "./chatgpt-plan-helper-package.js";
 import { createModelSessionStore } from "./model-session-store.js";
 import { createModelSessionKeyProvider } from "./model-session-keys.js";
 import { getDb, listDispatched, deleteDispatched, getReaperSummary, listReaperActions, getDispatchedIds } from "./dedup.js";
@@ -643,6 +644,11 @@ export interface AdminDeps {
   runProjectSetupChecks?: (project: string) => Promise<SetupChecksIngressResult<SetupCheckRun | null>>;
   /** The effective KG graph source test (`isRemoteKgStore`, AII-1974). Defaults to the real one; a test seam. */
   isRemoteKgStore?: () => boolean;
+  /**
+   * The ChatGPT plan helper npm package the pairing command names and `GET /downloads/<fileName>` serves
+   * (AII-2620). Defaults to `getChatGptPlanHelperPackage`; a test seam. `null` keeps the checkout command.
+   */
+  getChatGptPlanHelperPackage?: () => ChatGptPlanHelperPackage | null;
 }
 
 export interface AgentConfigAdminDeps {
@@ -1174,7 +1180,7 @@ export function handleAdminRequest(
     }
     const pairingMatch = url.match(/^\/api\/model-accounts\/([^/]+)\/chatgpt-pairing$/);
     if (pairingMatch && method === "POST") {
-      handleChatGptPairingMint(req, res, decodeURIComponent(pairingMatch[1]), gate.identity?.email ?? "access-code");
+      handleChatGptPairingMint(req, res, decodeURIComponent(pairingMatch[1]), gate.identity?.email ?? "access-code", deps);
       return true;
     }
     const pairingStatusMatch = url.match(/^\/api\/model-accounts\/([^/]+)\/chatgpt-status$/);
@@ -4615,7 +4621,7 @@ async function handleChatGptStatus(res: http.ServerResponse, profileId: string, 
 }
 
 /** Mints a single-use pairing code for the laptop helper (AII-1501). The code is in this response only; the table keeps its hash. */
-function handleChatGptPairingMint(req: http.IncomingMessage, res: http.ServerResponse, profileId: string, actor: string): void {
+function handleChatGptPairingMint(req: http.IncomingMessage, res: http.ServerResponse, profileId: string, actor: string, deps: AdminDeps): void {
   const head = getAccountProfile(profileId);
   if (!head) {
     json(res, 404, { error: "account profile not found" });
@@ -4635,12 +4641,13 @@ function handleChatGptPairingMint(req: http.IncomingMessage, res: http.ServerRes
   }
   const { code, expiresAt } = mintPairingCode(profileId, Date.now());
   const base = (process.env.OAUTH_REDIRECT_BASE_URL || process.env.RUNNER_CALLBACK_BASE_URL || `https://${req.headers.host ?? "<host>"}`).replace(/\/+$/, "");
+  // The same function serves the file, so the command always names the file the orchestrator actually serves.
+  const helperPackage = (deps.getChatGptPlanHelperPackage ?? getChatGptPlanHelperPackage)();
+  const command = helperPackage
+    ? `npx --yes ${base}/downloads/${helperPackage.fileName} connect --orchestrator ${base} --record ~/.ai-implement/chatgpt-plan.json`
+    : `node dist/chatgpt-plan-login.js connect --orchestrator ${base} --record ~/.ai-implement/chatgpt-plan.json`;
   console.log(`[admin] chatgpt pairing mint actor=${actor} profile=${profileId}`);
-  json(res, 200, {
-    code,
-    expiresAt,
-    command: `node dist/chatgpt-plan-login.js connect --orchestrator ${base} --record ~/.ai-implement/chatgpt-plan.json`,
-  });
+  json(res, 200, { code, expiresAt, command });
 }
 
 // Account mutations share references across profiles. Read and validate bodies before

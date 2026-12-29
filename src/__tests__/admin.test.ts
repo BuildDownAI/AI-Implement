@@ -8559,6 +8559,18 @@ describe("model accounts and stage configuration (AII-962)", () => {
       expect(after.filter((x) => x.used_at === null)).toHaveLength(1);
     });
 
+    it("names the served helper package in the command when one exists, and never the code", async () => {
+      const t = adminTok();
+      expect((await call("/api/model-accounts", "POST", t, codex())).status).toBe(201);
+      const helperPackage = { fileName: "chatgpt-plan-login-abcdef123456.tgz", bytes: Buffer.from("archive") };
+      const r = await call(url("gpt-1"), "POST", t, undefined, { getChatGptPlanHelperPackage: () => helperPackage });
+      expect(r.status).toBe(200);
+      expect(r.json.command.startsWith("npx --yes https://")).toBe(true);
+      expect(r.json.command).toContain(`/downloads/${helperPackage.fileName}`);
+      expect(r.json.command).toContain(" connect --orchestrator https://");
+      expect(r.json.command).not.toContain(r.json.code);
+    });
+
     it("refuses non-admins, unknown, wrong-type and inactive profiles", async () => {
       const t = adminTok();
       await call("/api/model-accounts", "POST", t, codex());
