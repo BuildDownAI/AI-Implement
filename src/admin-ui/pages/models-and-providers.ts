@@ -538,6 +538,7 @@ export const modelsAndProvidersScript = `(function () {
     add('div', 'Connect ChatGPT plan: ' + mpPairing.profileId);
     if (mpPairing.code) {
       add('div', 'Shown once. Paste the code when the command asks for it; it works once for the next 15 minutes and is not stored in readable form.', 'text-tertiary');
+      add('div', 'A team or business ChatGPT plan needs an admin step first. A global admin sets Global Admin Console → External access → All Open Source Software (OSS) → Use ChatGPT plan to Allowed.', 'text-tertiary');
       add('div', mpPairing.code, 'mono');
       add('div', 'Run on a computer that has Node:', 'text-tertiary');
       add('div', mpPairing.command, 'mono');

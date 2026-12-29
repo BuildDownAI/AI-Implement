@@ -1,5 +1,6 @@
 import { JSDOM } from "jsdom";
 import { describe, expect, it, vi } from "vitest";
+import { ADMIN_STEP_HINT } from "../../chatgpt-plan-login.js";
 import { modelsAndProvidersHtml, modelsAndProvidersScript } from "../pages/models-and-providers.js";
 
 describe("models-and-providers page", () => {
@@ -75,6 +76,13 @@ describe("models-and-providers page", () => {
     // The command is an npx one that needs only Node, so the old checkout instruction is gone.
     expect(modelsAndProvidersScript).toContain("Run on a computer that has Node:");
     expect(modelsAndProvidersScript).not.toContain("Run on the laptop, from a repo checkout after npm run build:");
+    // The admin step appears after the "Shown once." line and before the pairing code.
+    expect(modelsAndProvidersScript).toContain(ADMIN_STEP_HINT);
+    const shownOnce = modelsAndProvidersScript.indexOf("Shown once.");
+    const adminHint = modelsAndProvidersScript.indexOf(ADMIN_STEP_HINT);
+    const code = modelsAndProvidersScript.indexOf("add('div', mpPairing.code, 'mono')");
+    expect(adminHint).toBeGreaterThan(shownOnce);
+    expect(adminHint).toBeLessThan(code);
     // The code renders as text content into its own element, never into the account rows or storage.
     expect(modelsAndProvidersScript).toContain("let mpPairing = null");
     expect(modelsAndProvidersScript).not.toMatch(/(localStorage|sessionStorage)/);
