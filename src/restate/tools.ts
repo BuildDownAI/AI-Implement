@@ -82,6 +82,7 @@ import type {
   GetModelSettingsAnswer,
   ChatGptPlanStatusAnswer,
   GetProjectStageSettingsAnswer,
+  AddModelAccountAnswer,
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
@@ -96,6 +97,7 @@ import { getDeployPosture, type DeployPosture } from "../deploy-posture.js";
 import { isActiveSelfDeploy, type SelfDeployDefinition, type SelfDeployRecord } from "./self-deploy.js";
 import {
   createModelAccountAction,
+  patchModelAccountAction,
   putProjectAgentConfigAction,
   setProjectAgentModeAction,
   setProjectExecutionModeAction,
@@ -2267,6 +2269,12 @@ export const AddModelAccountArgsSchema = z.object({
   provider: z.string(), authMode: z.string(),
 }).strict();
 
+export const UpdateModelAccountArgsSchema = z.object({
+  profileId: z.string(),
+  identity: z.string().optional(),
+  status: z.enum(["active", "disabled", "archived"]).optional(),
+}).strict();
+
 export const SetProjectStageArgsSchema = z.object({
   teamKey: z.string(),
   stage: z.enum(STAGE_NAMES),
@@ -2299,6 +2307,40 @@ export const addModelAccountTool = tool(
     }
     return {
       structuredContent: result.body,
+      content: [{ type: "text", text: JSON.stringify(result.body) }],
+    };
+  },
+);
+
+export const updateModelAccountTool = tool(
+  {
+    description: "Change the name (identity) or the status (active, disabled, archived) of a model account. Every call saves a new revision. disabled and archived stop the account's use: a project stage that uses the account as its own then fails until the account is active again or the stage gets another account. It does not check whether a stage uses the account. It does not remove a stored credential or a ChatGPT plan sign-in.",
+    input: UpdateModelAccountArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "write",
+    auditDetail: (input) =>
+      `profileId=${auditValue(input.args.profileId)} status=${input.args.status ?? "unchanged"}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { profileId, identity, status } = input.args;
+    // An omitted field must be absent: the shared merge copies every key it is given.
+    const body = {
+      ...(identity === undefined ? {} : { identity }),
+      ...(status === undefined ? {} : { status }),
+    };
+    const result = Object.keys(body).length === 0
+      ? { status: 400, body: { error: "nothing to change" } }
+      : await ctx.run("update-model-account", () =>
+        patchModelAccountAction(profileId, body, modelAdminDeps()), { maxRetryAttempts: 1 });
+    if (result.status >= 400) {
+      return {
+        ...toolError(JSON.stringify(result)),
+        structuredContent: refusalDetail(result.status, result.body),
+      };
+    }
+    return {
+      structuredContent: result.body as AddModelAccountAnswer,
       content: [{ type: "text", text: JSON.stringify(result.body) }],
     };
   },
@@ -3141,6 +3183,7 @@ export const orchestratorTools = restate.service({
     create_issue: createIssueTool,
     update_project_settings: updateProjectSettingsTool,
     add_model_account: addModelAccountTool,
+    update_model_account: updateModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,
     get_chatgpt_plan_status: getChatGptPlanStatusTool,
     set_project_stage: setProjectStageTool,

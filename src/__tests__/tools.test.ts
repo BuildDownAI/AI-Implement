@@ -132,6 +132,7 @@ vi.mock("../config.js", async (importOriginal) => ({
 // and nothing here needs the rest of that module's (much heavier) real behaviour.
 vi.mock("../admin.js", () => ({
   createModelAccountAction: vi.fn(),
+  patchModelAccountAction: vi.fn(),
   putProjectAgentConfigAction: vi.fn(),
   setProjectAgentModeAction: vi.fn(),
   setProjectExecutionModeAction: vi.fn(),
@@ -3863,13 +3864,13 @@ describe("model tools shared action dispatch", () => {
 
 // Exercise the SDK's actual input deserializer, rather than bypassing it by calling
 // the transposed handler directly. This also checks strict refusals precede ctx.run.
-function invokeModelTool(handler: Function, name: string, args: unknown, calls: RunCall[] = []) {
+function invokeModelTool(handler: Function, name: string, args: unknown, calls: RunCall[] = [], caller: Caller = SYSTEM_ADMIN) {
   const wrapper = Object.getOwnPropertySymbols(handler)
     .map(symbol => (handler as unknown as Record<symbol, unknown>)[symbol])
     .find(value => typeof value === "object" && value !== null && "invoke" in value) as {
       invoke(ctx: restate.Context, bytes: Uint8Array): Promise<Uint8Array>;
     };
-  return wrapper.invoke(fakeContext(name, calls), Buffer.from(JSON.stringify({ caller: SYSTEM_ADMIN, args })))
+  return wrapper.invoke(fakeContext(name, calls), Buffer.from(JSON.stringify({ caller, args })))
     .then(bytes => JSON.parse(Buffer.from(bytes).toString()) as import("../restate/tools.js").ToolResponse);
 }
 
@@ -3880,6 +3881,7 @@ describe("model administration acceptance through shared actions", () => {
     const admin = await vi.importActual<typeof import("../admin.js")>("../admin.js");
     const mocked = await import("../admin.js");
     vi.mocked(mocked.createModelAccountAction).mockImplementation(admin.createModelAccountAction);
+    vi.mocked(mocked.patchModelAccountAction).mockReset().mockImplementation(admin.patchModelAccountAction);
     vi.mocked(mocked.putProjectAgentConfigAction).mockImplementation(admin.putProjectAgentConfigAction);
     const store = await import("../agent-config-store.js");
     vi.mocked(getMappings).mockReturnValue({ AII: makeMapping() });
@@ -3930,6 +3932,109 @@ describe("model administration acceptance through shared actions", () => {
       expect(JSON.parse(refused.content[0].text)).toEqual(refusal);
       expect(refused.structuredContent).toEqual({ refused: { status: args === account ? 409 : 400, error: refusal.body.error } });
       expect(fresh.store.listAccountProfiles()).toEqual([expectedHead]);
+    }
+  });
+
+  const stored = { ...account, revision: 1, status: "active" } as const;
+
+  async function setupUpdate() {
+    const context = await setup();
+    context.store.saveAccountProfileRevision({ ...account, agent: "claude", provider: "openrouter", authMode: "openrouter-api-key", revision: 1 });
+    context.store.saveAccountProfileRevision({
+      profileId: "referenced", identity: "Referenced", revision: 1,
+      agent: "claude", provider: "openrouter", authMode: "openrouter-api-key",
+      metadata: { credentialRef: "model-account:shared" },
+    });
+    const mocked = await import("../admin.js");
+    return { ...context, action: vi.mocked(mocked.patchModelAccountAction) };
+  }
+
+  it.each([
+    { status: "archived" }, { status: "disabled" }, { identity: "Renamed" },
+  ])("updates a model account through the shared action with only %j", async patch => {
+    const { store, tools, action } = await setupUpdate();
+    const calls: RunCall[] = [];
+    const result = await invokeModelTool(tools.updateModelAccountTool, "update_model_account", { profileId: "router", ...patch }, calls);
+    expect(result.isError).toBeUndefined();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(action.mock.calls[0][0]).toBe("router");
+    expect(action.mock.calls[0][1]).toStrictEqual(patch);
+    expect(calls).toEqual([expect.objectContaining({ name: "update-model-account", options: { maxRetryAttempts: 1 } })]);
+    expect(store.getAccountProfile("router")).toEqual({ ...stored, ...patch, revision: 2 });
+    const { status = "active", identity = account.identity } = patch as { status?: string; identity?: string };
+    expect(result.structuredContent).toMatchObject({ identity, revision: 2, profileStatus: status });
+    expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
+  });
+
+  it("keeps the stored credential reference across a model account update", async () => {
+    const { store, tools } = await setupUpdate();
+    await invokeModelTool(tools.updateModelAccountTool, "update_model_account", { profileId: "referenced", status: "disabled" });
+    expect(store.getAccountProfile("referenced")).toMatchObject({ revision: 2, status: "disabled" });
+    expect(store.lookupCredentialReference("referenced", 2)).toBe("model-account:shared");
+  });
+
+  it("refuses a model account update that names nothing to change, without a step", async () => {
+    const { store, tools, action } = await setupUpdate();
+    const calls: RunCall[] = [];
+    const result = await invokeModelTool(tools.updateModelAccountTool, "update_model_account", { profileId: "router" }, calls);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({ refused: { status: 400, error: "nothing to change" } });
+    expect(action).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    expect(store.getAccountProfile("router")).toEqual(stored);
+  });
+
+  it.each([
+    { args: { profileId: "missing", status: "archived" }, status: 404, error: "account profile not found" },
+    { args: { profileId: "router", identity: "" }, status: 400, error: "profile identity must be a non-empty string" },
+  ])("keeps the status $status of a model account update refusal", async ({ args, status, error }) => {
+    const { store, tools } = await setupUpdate();
+    const result = await invokeModelTool(tools.updateModelAccountTool, "update_model_account", args);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({ refused: { status, error } });
+    expect(store.getAccountProfile("router")).toEqual(stored);
+  });
+
+  it.each([
+    { credentialRef: "model-account:router" }, { agent: "codex" }, { provider: "openai" },
+    { authMode: "openai-api-key" }, { status: "deleted" },
+  ])("refuses %j on a model account update at the SDK boundary", async patch => {
+    const { store, tools, action } = await setupUpdate();
+    const calls: RunCall[] = [];
+    await expect(invokeModelTool(tools.updateModelAccountTool, "update_model_account", { profileId: "router", identity: "Renamed", ...patch }, calls))
+      .rejects.toThrow("deserialize");
+    expect(action).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    expect(store.getAccountProfile("router")).toEqual(stored);
+  });
+
+  it("describes the effects of a model account update", async () => {
+    const source = readFileSync("src/restate/tools.ts", "utf8");
+    const description = source.slice(source.indexOf("export const updateModelAccountTool")).split("input:")[0];
+    for (const statement of [
+      "Change the name (identity) or the status",
+      "Every call saves a new revision",
+      "a project stage that uses the account as its own then fails until the account is active again or the stage gets another account",
+      "does not check whether a stage uses the account",
+      "does not remove a stored credential or a ChatGPT plan sign-in",
+    ]) expect(description).toContain(statement);
+  });
+
+  it.each([
+    { args: { profileId: "router", identity: "PRIVATE NAME", status: "archived" }, line: "profileId=router status=archived" },
+    { args: { profileId: "router", identity: "PRIVATE NAME" }, line: "profileId=router status=unchanged" },
+    { args: { profileId: "router\nforged", identity: "PRIVATE NAME" }, line: "profileId=invalid status=unchanged" },
+  ])("audits a model account update as $line without the identity", async ({ args, line }) => {
+    const { tools } = await setupUpdate();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    for (const caller of [SYSTEM_ADMIN, { kind: "human", email: "u@example.com", role: "user", grants: [] }]) {
+      log.mockClear();
+      await invokeModelTool(tools.updateModelAccountTool, "update_model_account", args, [], caller as Caller);
+      const lines = log.mock.calls.map(call => call.join(" ")).filter(text => text.includes("tool=update_model_account"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(line);
+      expect(lines[0]).not.toContain("PRIVATE NAME");
+      expect(lines[0]).not.toContain("\n");
     }
   });
 
@@ -4152,7 +4257,7 @@ describe("model administration acceptance through shared actions", () => {
   it("routes every orchestratorTools handler through the MCP door and keeps documented counts accurate", async () => {
     const { tools } = await setup();
     const docs = readFileSync("docs/mcp-server.md", "utf8");
-    for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
+    for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["update_model_account", tools.updateModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
       expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service[name]).toBe(handler);
       // unpark_issue is the sole user-role write (AII-2511); every other write is admin.
       expect(docs).toContain(`| \`${name}\` | ${name === "unpark_issue" ? "user" : "admin"} |`);
@@ -4160,8 +4265,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(30);
-    expect(docs).toContain("thirty declared write handlers");
+    expect(writes).toBe(31);
+    expect(docs).toContain("thirty-one declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });

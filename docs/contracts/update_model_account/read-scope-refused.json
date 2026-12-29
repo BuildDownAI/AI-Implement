@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan",
+      "status": "archived"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: update_model_account requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

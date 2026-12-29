@@ -1,5 +1,5 @@
 // The recorded exchanges of the six model setup tools (AII-2520), of
-// `get_chatgpt_plan_status`, of `add_model_account`, and the `baseline-*`
+// `get_chatgpt_plan_status`, of `add_model_account`, of `update_model_account`, and the `baseline-*`
 // exchanges the control plane replays when it applies the BuildDown baseline to a project
 // (AII-2601, CON-350): each docs/contracts/<tool>/<scenario>.json holds one
 // `{ request, status, response }` made through the real route as the control-plane `service`
@@ -20,6 +20,7 @@ import {
   SetAbTestShareArgsSchema,
   SetModelSettingsArgsSchema,
   SetProjectStageArgsSchema,
+  UpdateModelAccountArgsSchema,
 } from "../restate/tools.js";
 import {
   AbTestShareAnswerSchema,
@@ -103,6 +104,7 @@ const ARG_SCHEMAS = {
   set_project_stage: SetProjectStageArgsSchema,
   get_chatgpt_plan_status: GetChatGptPlanStatusArgsSchema,
   add_model_account: AddModelAccountArgsSchema,
+  update_model_account: UpdateModelAccountArgsSchema,
 } as const;
 
 let config: typeof import("../config.js");
@@ -624,6 +626,68 @@ describe("add_model_account", () => {
       content: [{ type: "text", text: "forbidden: add_model_account requires the admin role" }],
     });
     expect(store.listAccountProfiles()).toEqual([]);
+    checkExchange(TOOL, "read-scope-refused", recorded);
+  });
+});
+
+describe("update_model_account", () => {
+  const TOOL = "update_model_account";
+  const SEED = {
+    profileId: "chatgpt-plan", identity: "ChatGPT plan", agent: "codex", provider: "openai", authMode: "codex-subscription",
+  } as const;
+  const SEEDED_HEAD = { ...SEED, revision: 1, status: "active" };
+  const record = (args: Record<string, unknown>, scope = "orchestrator:projects") =>
+    recordExchange(TOOL, { args }, { scope });
+
+  beforeEach(() => {
+    store.saveAccountProfileRevision({ ...SEED, revision: 1 });
+  });
+
+  it("records a rename and archive by a projects token", async () => {
+    const args = { profileId: SEED.profileId, identity: "Retired ChatGPT plan", status: "archived" };
+    const recorded = await record(args);
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBeFalsy();
+    const answer = expectAnswer(recorded, AddModelAccountAnswerSchema);
+    expect(answer).toMatchObject({ ...SEED, identity: args.identity, revision: 2, profileStatus: "archived" });
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(answer));
+    expect(store.getAccountProfile(SEED.profileId)).toEqual({ ...SEEDED_HEAD, identity: args.identity, revision: 2, status: "archived" });
+    checkExchange(TOOL, "ok", recorded);
+  });
+
+  it("records an unknown profile", async () => {
+    const recorded = await record({ profileId: "unknown-account", status: "archived" });
+    const error = "account profile not found";
+    expectRefusal(recorded, 404, error);
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({ status: 404, body: { error } }));
+    checkExchange(TOOL, "profile-not-found", recorded);
+  });
+
+  it("records the store's refusal of an empty identity", async () => {
+    const recorded = await record({ profileId: SEED.profileId, identity: "" });
+    const error = "profile identity must be a non-empty string";
+    expectRefusal(recorded, 400, error);
+    expect(store.getAccountProfile(SEED.profileId)).toEqual(SEEDED_HEAD);
+    checkExchange(TOOL, "invalid-identity", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    const recorded = await record({ profileId: SEED.profileId, status: "archived", credentialRef: "model-account:chatgpt-plan" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    expect(store.getAccountProfile(SEED.profileId)).toEqual(SEEDED_HEAD);
+    checkExchange(TOOL, "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    const recorded = await record({ profileId: SEED.profileId, status: "archived" }, "orchestrator:read");
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: update_model_account requires the admin role" }],
+    });
+    expect(store.getAccountProfile(SEED.profileId)).toEqual(SEEDED_HEAD);
     checkExchange(TOOL, "read-scope-refused", recorded);
   });
 });
