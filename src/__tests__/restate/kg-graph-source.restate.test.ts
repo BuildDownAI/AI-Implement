@@ -20,6 +20,7 @@ import { KG_GRAPH_SOURCE_SETTING_KEY, setKgGraphSource, setStardogValues, type K
 import { getDb } from "../../dedup.js";
 import { initSettingsTable } from "../../runner-mode.js";
 import * as restate from "@restatedev/restate-sdk";
+import { StardogConfigError } from "../../stardog-client.js";
 
 interface ToolResult {
   content?: Array<{ type: string; text: string }>;
@@ -226,6 +227,27 @@ describe("set_kg_graph_source (Restate)", () => {
     expect(fixture.calls).toBe(3);
     expect(fixture.saves).toEqual(["stardog_run"]);
     expect(fixture.restarts).toBe(1);
+  });
+
+  it("a configuration error ends the test at once and answers its message (retry-enabled)", async () => {
+    const env = retryEnv;
+    const message = "Stardog Run endpoint must be an HTTPS URL without userinfo";
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({
+      countTriples: async () => {
+        fixture.calls += 1;
+        throw new StardogConfigError(message);
+      },
+    }));
+    const result = await switchSource(env, "stardog_run");
+    expect(result.isError).not.toBe(true);
+    expect(resultBody(result)).toEqual({ switched: false, error: message });
+    // A retry cannot fix it, so the test query is called exactly once.
+    expect(fixture.calls).toBe(1);
+    expect(fixture.saves).toEqual([]);
+    expect(fixture.restarts).toBe(0);
+    expect(getDb().prepare("SELECT value FROM settings WHERE key = ?").get(KG_GRAPH_SOURCE_SETTING_KEY)).toBeUndefined();
+    // The switch's end frees the lock, so a refresh is admitted without waiting for `watchSwitch`.
+    expectRefreshAdmitted(await triggerRefresh(env));
   });
 
   it("a switch suspended on a failing Stardog test keeps the lock until it ends (retry-enabled)", async () => {

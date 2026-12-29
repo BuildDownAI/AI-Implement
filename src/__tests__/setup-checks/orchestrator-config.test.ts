@@ -132,11 +132,59 @@ describe("kg.remote-store", () => {
     vi.unstubAllEnvs();
   });
 
-  function stubPasswordMode() {
-    vi.stubEnv("KG_STARDOG_ENDPOINT", "https://stardog.example");
+  function stubPasswordMode(endpoint = "https://stardog.example") {
+    vi.stubEnv("KG_STARDOG_ENDPOINT", endpoint);
     vi.stubEnv("KG_STARDOG_USER", "kg-user");
     vi.stubEnv("KG_STARDOG_PASSWORD", "password-sentinel");
   }
+
+  it("fails in password mode when the endpoint is not https, naming no part of it", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode("http://stardog.example");
+    kg.setStardogValues({ db: "graph", namespace: "https://kg.example/", token: "" });
+    const result = await check.run(makeSetupCheckContext({ env: {} }));
+    expect(result).toEqual([{
+      state: "fail",
+      detail: "KG_STARDOG_ENDPOINT is not valid: Stardog Run endpoint must be an HTTPS URL without userinfo",
+      fix: "Set the KG_STARDOG_ENDPOINT secret to an https:// address with no credentials.",
+    }]);
+    expect(JSON.stringify(result)).not.toContain("stardog.example");
+  });
+
+  it("reports the endpoint failure before missing values", async () => {
+    const { check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode("http://stardog.example");
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toMatchObject([{ state: "fail", detail: "KG_STARDOG_ENDPOINT is not valid: Stardog Run endpoint must be an HTTPS URL without userinfo" }]);
+  });
+
+  it("fails on a bad endpoint even with a stored token, so it never falls back to the token", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode("http://stardog.example");
+    kg.setStardogValues({ db: "graph", namespace: "https://kg.example/", token: "token-sentinel" });
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toMatchObject([{ state: "fail", detail: expect.stringContaining("KG_STARDOG_ENDPOINT is not valid") }]);
+  });
+
+  it("fails on an endpoint that is not a URL without repeating it", async () => {
+    const { check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode("not-a-url-sentinel");
+    const result = await check.run(makeSetupCheckContext({ env: {} }));
+    expect(result).toMatchObject([{ state: "fail", detail: "KG_STARDOG_ENDPOINT is not valid: Stardog Run endpoint is not a valid URL" }]);
+    expect(JSON.stringify(result)).not.toContain("not-a-url-sentinel");
+  });
+
+  it("is not applicable on a local-graph image even with a bad password-mode endpoint", async () => {
+    const { check } = await storedCheck();
+    kgImage.remote = false;
+    stubPasswordMode("http://stardog.example");
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toMatchObject([{ state: "not-applicable", detail: "The knowledge graph is served from the local sidecar store" }]);
+  });
 
   it("passes in password mode with a database and a namespace and no token", async () => {
     const { kg, check } = await storedCheck();

@@ -64,6 +64,7 @@ import { isKgDegraded } from "../deploy-notify.js";
 import { readDiskSpace } from "../disk-space.js";
 import { isKgUnavailable, sidecarHealthFields, getKgMemoryProvider, KG_TOOL_CAPABILITY } from "../kg-provider.js";
 import { getStardogValues, type KgGraphSource } from "../kg-graph-source.js";
+import { StardogConfigError } from "../stardog-client.js";
 import { isRemoteKgStore } from "../kg-sidecar.js";
 import { getRestateRetentionDays, getVolumeSnapshotRetentionDays } from "./retention.js";
 import { getRestateStatus } from "./status.js";
@@ -2962,7 +2963,15 @@ export const setKgGraphSourceTool = tool(
         try {
           // One journaled step: Restate repeats it within the budget, and the pause between
           // tries is bounded by maxRetryInterval (15 s in production, not the SDK's 10 s cap).
-          triples = await ctx.run("stardog-test", () => deps.countTriples(), {
+          triples = await ctx.run("stardog-test", async () => {
+            try {
+              return await deps.countTriples();
+            } catch (err) {
+              // A StardogConfigError names a bad setting, so no retry can pass; end the step now.
+              if (err instanceof StardogConfigError) throw new restate.TerminalError(err.message);
+              throw err;
+            }
+          }, {
             maxRetryDuration: deps.testMaxRetryDurationMs ?? STARDOG_TEST_MAX_RETRY_DURATION_MS,
             initialRetryInterval: deps.testPauseMs,
             maxRetryInterval: deps.testPauseMs,

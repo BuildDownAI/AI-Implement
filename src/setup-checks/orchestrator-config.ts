@@ -3,6 +3,7 @@
 import { hasEphemeralFullAccessOptIn } from "../model-auth-contract.js";
 import { projectSetsOwnStages } from "../agent-config.js";
 import { getStardogValues } from "../kg-graph-source.js";
+import { stardogEndpointProblem } from "../stardog-client.js";
 import { dirname } from "node:path";
 import { isRemoteKgStore } from "../kg-sidecar.js";
 import { allowlistFromEnv, hasAdminAddress } from "../access-entries.js";
@@ -187,6 +188,14 @@ export const ORCHESTRATOR_CONFIG_CHECKS: readonly SetupCheck[] = [
       if (!isRemoteKgStore()) return [{
         state: "not-applicable",
         detail: "The knowledge graph is served from the local sidecar store",
+      }];
+      // In password mode an endpoint that no sign-in can use fails before the missing values,
+      // so the operator sees the cause at once and never falls back to the token.
+      const endpointProblem = stardogEndpointProblem();
+      if (endpointProblem !== undefined) return [{
+        state: "fail",
+        detail: `KG_STARDOG_ENDPOINT is not valid: ${endpointProblem}`,
+        fix: "Set the KG_STARDOG_ENDPOINT secret to an https:// address with no credentials.",
       }];
       const values = getStardogValues();
       const required = { KG_STARDOG_RUN_TOKEN: values.credentialSet, KG_STARDOG_DB: values.db, KG_NAMESPACE: values.namespace };

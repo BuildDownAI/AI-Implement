@@ -882,6 +882,38 @@ describe("Stardog password mode", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  describe("stardogEndpointProblem", () => {
+    it.each([
+      ["not https", "http://query.stardog.example", ["query.stardog.example"]],
+      ["carrying a user and a password", "https://tenant-user:hunter2@query.stardog.example", ["tenant-user", "hunter2", "query.stardog.example"]],
+      ["not a URL", "not-a-url-sentinel", ["not-a-url-sentinel"]],
+    ])("returns a text for an endpoint that is %s, naming no part of it", async (_label, endpoint, parts) => {
+      const { modules } = await fixture();
+      stubLogin(endpoint);
+      const fake = routes().install();
+      const problem = modules.client.stardogEndpointProblem();
+      expect(typeof problem).toBe("string");
+      expect((problem as string).length).toBeGreaterThan(0);
+      for (const part of parts) expect(problem as string).not.toContain(part);
+      expect(fake.calls).toHaveLength(0);
+    });
+
+    it("returns undefined for a valid endpoint and makes no request", async () => {
+      const { modules } = await fixture();
+      stubLogin();
+      const fake = routes().install();
+      expect(modules.client.stardogEndpointProblem()).toBeUndefined();
+      expect(fake.calls).toHaveLength(0);
+    });
+
+    it("returns undefined when password mode is off, even with a bad endpoint", async () => {
+      const { modules } = await fixture();
+      stubLogin("http://query.stardog.example", "", "");
+      expect(modules.kg.getStardogValues().passwordMode).toBe(false);
+      expect(modules.client.stardogEndpointProblem()).toBeUndefined();
+    });
+  });
+
   const SCHEMA_GRAPH = "tag:stardog:api:context:schema";
   const CARDS_GRAPH = "tag:builddown:kg:cards";
 

@@ -145,6 +145,23 @@ function httpsBase(raw: string, label: string): string {
 }
 
 /**
+ * The `KG_STARDOG_ENDPOINT` problem in password mode, or `undefined` when it is fine or
+ * password mode is off. Uses the same rule as `signIn`, so a setup check and a sign-in agree.
+ * Makes no request, and the text is `httpsBase`'s fixed wording — never any part of the URL,
+ * which may carry a credential.
+ */
+export function stardogEndpointProblem(): string | undefined {
+  const values = getStardogValues();
+  if (!values.passwordMode) return undefined;
+  try {
+    httpsBase(values.endpoint, "endpoint");
+    return undefined;
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
+
+/**
  * The console's `/api/token` names the endpoint as `<ns>/<name>`, the same pair the base
  * store splits out of the console's endpoint target. The stored endpoint is the URL the
  * console shows, so its host is the namespace and its first path segment the name:
