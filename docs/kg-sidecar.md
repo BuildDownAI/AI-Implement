@@ -201,7 +201,8 @@ On the Stardog image with query code and values present, it sends one real COUNT
 (`src/stardog-client.ts`: in token mode the console `POST /api/token` exchange,
 then the edge's `/edge/token`, with the stored values; in password mode basic
 authentication at the query address), retrying for up to 6 minutes because a sleeping
-endpoint takes 2–5 minutes to wake. Only a passing test saves the row and restarts
+endpoint takes 2–5 minutes to wake. In password mode, a query address that is not a
+valid HTTPS URL stops the test at once. Only a passing test saves the row and restarts
 the sidecar. A failing test changes nothing. `sidecar` saves and restarts with no
 test, and is refused with `no-sidecar-graph` on the Stardog image. That refusal
 carries the message “This image has no local graph. Stardog is the only graph

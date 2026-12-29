@@ -101,8 +101,13 @@ interface StardogJson {
   [key: string]: unknown;
 }
 
-/** A password-mode setting is missing or invalid, so a retry cannot succeed. */
+/** A password-mode setting is missing or invalid, or an import needs token mode, so a retry cannot succeed. */
 export class StardogConfigError extends Error {}
+
+/** The missing token stays a plain `Error`, so the `stardog-test` tool step keeps retrying it. */
+export function isStardogConfigFailure(err: unknown): boolean {
+  return err instanceof StardogConfigError || (err instanceof Error && err.message === "Stardog Run token is not set");
+}
 
 /** The call's one deadline expired; the message names the step but never a value or header. */
 class StardogDeadlineError extends Error {
@@ -419,8 +424,8 @@ async function importAuth(fetchImpl: typeof fetch, signal: AbortSignal) {
   const apiToken = getStardogRunToken();
   if (!apiToken) throw new Error("Stardog Run token is not set");
   const { authorization, bearer, endpoint } = await signIn(fetchImpl, signal);
-  // Token mode only: a password sign-in has no bearer, and its import never reaches this call.
-  if (!bearer) throw new Error("Stardog import needs token mode");
+  // A password sign-in has no bearer; the mode can change after a token import was journaled.
+  if (!bearer) throw new StardogConfigError("Stardog import needs token mode");
   return { apiToken, authorization, bearer, endpoint, platform: httpsBase(getStardogValues().runPlatform, "platform") };
 }
 
