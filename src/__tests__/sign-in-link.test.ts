@@ -13,7 +13,7 @@ import type * as SessionModule from "../admin-session.js";
 import type * as DedupModule from "../dedup.js";
 import type * as AccessEntriesModule from "../access-entries.js";
 import { makeAppConfig, makeProvider, makeRegistry } from "./helpers/builders.js";
-import { fakeFetch } from "./helpers/fake-fetch.js";
+import { fakeFetch, type Routes } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
 const request = globalThis.fetch;
@@ -434,7 +434,7 @@ describe("redemption handler", () => {
 });
 
 describe("the real server route", () => {
-  async function serve(env: { enabled?: string; emails?: string } = {}) {
+  async function serve(env: { enabled?: string; emails?: string } = {}, routes: Routes = {}) {
     if (env.enabled !== undefined) process.env.ADMIN_SIGN_IN_LINK_ENABLED = env.enabled;
     process.env.OAUTH_REDIRECT_BASE_URL = BASE_URL;
     process.env.OAUTH_ALLOWED_EMAILS = env.emails ?? ADMIN.email;
@@ -447,7 +447,7 @@ describe("the real server route", () => {
         dedup: () => import("../dedup.js"),
       },
     });
-    fakeFetch({}).install();
+    fakeFetch(routes).install();
     const server = modules.index.startServer(
       makeAppConfig({ healthPort: 0, adminAccessCode: "test-access-code", oauthRedirectBaseUrl: BASE_URL }),
       makeRegistry({ provider: makeProvider() }),
@@ -679,6 +679,52 @@ describe("the real server route", () => {
 
     // Other ordinary admin routes stay usable.
     expect((await request(`${base}/api/mappings`, { headers: { cookie } })).status).toBe(200);
+  });
+
+  it("refuses add_access_entry for a link session, direct and wrapped, server-side", async () => {
+    const { base, link, dedup } = await serve(
+      { enabled: "true" },
+      {
+        // The wrapped path checks the inner name against the discovered catalogue first.
+        "GET /services/orchestratorTools": {
+          json: {
+            handlers: [
+              {
+                name: "add_access_entry",
+                documentation: "add_access_entry.",
+                metadata: { "mcp.type": "tool", "mcp.role": "admin", "mcp.operation": "write" },
+                input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+              },
+            ],
+          },
+        },
+      },
+    );
+    const answer = await mint(link);
+    const redeemed = await request(`${base}/api/auth/link/${codeOf(answer.link)}`, { redirect: "manual" });
+    const cookie = (redeemed.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const add = { email: "newcomer@example.com", role: "admin" };
+    const refusal = { error: "A sign-in-link session cannot edit the access list" };
+
+    const direct = await request(`${base}/api/tools/add_access_entry`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ args: add }),
+    });
+    expect(direct.status).toBe(403);
+    expect(await direct.json()).toEqual(refusal);
+
+    const wrapped = await request(`${base}/api/tools/call_orchestrator_tool`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ args: { name: "add_access_entry", arguments: add } }),
+    });
+    expect(wrapped.status).toBe(403);
+    expect(await wrapped.json()).toEqual(refusal);
+
+    // Neither path reached the handler, so no address was stored.
+    expect((dedup.getDb().prepare("SELECT COUNT(*) AS n FROM access_entries").get() as { n: number }).n).toBe(0);
   });
 
   it("keeps an ordinary SSO session editable on the Access page", async () => {

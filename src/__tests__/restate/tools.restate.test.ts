@@ -77,6 +77,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     case "deliver_github_webhook": return { event: "pull_request", deliveryId: "grant-test-delivery", payload: {} };
     // Strict empty args: the shared permissive fields would be an ingress 400, not a role refusal.
     case "create_admin_sign_in_link": return {};
+    case "add_access_entry": return { email: "grant-test@example.com", role: "user" };
     default: return fallback;
   }
 }

@@ -23,11 +23,11 @@ Two rules are enforced at write time rather than left to the caller:
 
 ## Where the list comes from
 
-`OAUTH_ALLOWED_DOMAINS` and `OAUTH_ALLOWED_EMAILS` **seed** the allowlist. They apply while nothing is stored, and the **first save at `/admin#access` hands authority to the database permanently** — from then on the environment values are displayed on that page as stale, and never consulted.
+`OAUTH_ALLOWED_DOMAINS` and `OAUTH_ALLOWED_EMAILS` **seed** the allowlist. They apply while nothing is stored, and the **first save at `/admin#access` or the first `add_access_entry` addition hands authority to the database permanently** — from then on the environment values are displayed on that page as stale, and never consulted.
 
 The handover is deliberately operator-driven, never a boot-time migration. Two consequences worth knowing:
 
-- An existing deployment that never opens the Access page behaves exactly as it did before the page existed.
+- An existing deployment that never opens the Access page and never calls `add_access_entry` behaves exactly as it did before the page existed.
 - The fallback is a safety net, not a revert. An empty stored table means the environment values apply again, so a lost volume degrades to the seed rather than locking everyone out. Emptying the list deliberately is refused: the self-lockout guard sees a stored list that no longer admits its author.
 
 ## Sign-in providers
@@ -212,6 +212,17 @@ The Access page renders the recent entries, summarizing each as added / removed 
 
 Self-lockout and last-admin both run *inside* the transaction and against the real post-write result, so neither can be fooled by predicting the outcome, and a refusal rolls the whole save back including its audit row. The shape rules above — a domain cannot be `admin`, and the 200-entry cap — are checked earlier, before the transaction opens.
 
+## Adding an address through `/mcp`
+
+An admin can admit one person from an agent session with `add_access_entry` (`docs/mcp-server.md`), without opening the Access page.
+
+- **Human admin only.** The tool is `role: "admin"`. A `user` caller is refused by the tool wrapper before the handler runs: `forbidden: add_access_entry requires the admin role`. A `service` caller (the control plane's token, for example) carries that same `user` role and is refused the same way, and one whose role would otherwise admit it is refused by the wrapper's machine rule, `forbidden: add_access_entry is not available to a machine caller`. A `system` caller carries `admin` but is no person, and an access-code session or an incomplete human identity has no name behind it, so all three reach the handler and are refused with `access-entry-human-admin-required`: a change to who gets in must name a person.
+- **Not from a sign-in-link session.** A session opened by a one-time sign-in link carries an admin identity but no person behind it, so `POST /api/tools/add_access_entry` answers **403** (`A sign-in-link session cannot edit the access list`) before the tool runs — direct or wrapped in `call_orchestrator_tool`, the same refusal the Access page's save answers.
+- **Add-only.** It never removes an entry, adds a domain or changes a role. A listed address keeps its role and answers `unchanged`, so a role change stays a decision for the Access page.
+- **The seed handover.** When nothing is stored yet, the addition saves the whole environment seed plus the new address rather than the new address alone — otherwise the first stored save would silently drop every seed entry.
+- **The same guards and audit row.** The write goes through `saveAccessEntries`, so the self-lockout and last-admin guards and the `access_audit` row are exactly the page's. A guard that refuses the save answers `access-entry-not-saved`, and nothing is written.
+- **The organization-role limit.** An admin admitted only by the BuildDown organization role and by no entry in the resulting list is refused by the self-lockout guard, so the answer is `access-entry-not-saved`. The Access page has the same limit: the guard matches the caller against the list being saved, and an organization-role grant is not a stored entry.
+
 ## Recovery from lockout
 
 When nobody can sign in, recovery is a **command run on the host**, not a credential:
@@ -242,7 +253,7 @@ With the switch on, an allowlisted `admin` on `/mcp` calls `create_admin_sign_in
 
 `GET /api/auth/link/<code>` redeems it. The row is deleted in the same statement that reads it, so a code works once; unknown, spent, expired and refused links all answer the same **404**, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The stored identity is re-checked against the allowlist **at redemption**, and the link is refused unless it is still `admin` at that moment — a role is never carried with the code. If the allowlist cannot be read at that moment, the link is refused (and spent) rather than admitting from the last cached list; SSO and access-code sessions keep their existing behavior. A good code mints an ordinary 24-hour session (`createSession`) and redirects to `/admin`; the per-request re-check in `authenticateAdminRequest` applies as usual.
 
-A link session is **read-only on the Access page**, enforced by the server: it cannot save the allowlist, clear bindings, or read or write page grants. It is marked on its `admin_sessions` row (`sign_in_link`), so SSO and access-code sessions keep their existing behavior. `GET /api/session-identity` reports `authMethod: "sign-in-link"`, and `GET /api/access` reports `canEdit: false`.
+A link session is **read-only on the Access page**, enforced by the server: it cannot save the allowlist (including through the `add_access_entry` tool, direct or wrapped), clear bindings, or read or write page grants. It is marked on its `admin_sessions` row (`sign_in_link`), so SSO and access-code sessions keep their existing behavior. `GET /api/session-identity` reports `authMethod: "sign-in-link"`, and `GET /api/access` reports `canEdit: false`.
 
 One audit line is written when a link is created (the tool wrapper's write line) and one when it is redeemed, naming the email, provider and subject. No line contains the code or the link.
 
