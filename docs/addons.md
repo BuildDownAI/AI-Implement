@@ -50,7 +50,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | An entry that throws when it is imported, a missing module inside it included | `failed`, `import-failed`, with the thrown message |
 | An entry whose import does not finish within the time limit | `failed`, `import-failed`, "did not finish importing within <ms> ms" |
 | No default export, or one that fails the schema | `failed`, `invalid-manifest`, naming the field at fault |
-| A manifest that throws while the loader reads it, such as from a getter | `failed`, `import-failed`, with the thrown message, and the add-on's `id` when a tool threw after the manifest's own fields were read |
+| A manifest that throws while the loader reads it, such as from a getter | `failed`, `import-failed`, with the thrown message, and the add-on's `id` when a tool or a service threw after the manifest's own fields were read |
 | A manifest whose `name` differs from its folder's name | `failed`, `name-mismatch`, naming both |
 | A manifest whose `orchestratorMajor` differs from the running major | `failed`, `wrong-major`, naming both majors |
 | A manifest with a tool that is misnamed, or not declared with `addonTool()` | `failed`, `invalid-manifest`, naming every tool at fault |
@@ -58,6 +58,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | A manifest with tools, when the loader is not told which names the tool doors answer | `failed`, `tool-conflict`, labeled `add-on tools (orchestrator fault):` |
 | A manifest with a tool that cannot be built from its declaration | `failed`, `invalid-manifest`, naming the tool and the builder's error |
 | A manifest with tools, when the loader is not given the add-on tool builder | `failed`, `invalid-manifest`, labeled `add-on tools (orchestrator fault):` |
+| A manifest with a service that is not an object with a string `name` | `failed`, `invalid-manifest`, naming its position (`services.1`) |
 | A manifest with a service that is misnamed | `failed`, `invalid-manifest`, naming the service's name and the rule |
 | A manifest whose services cannot be built into one endpoint, such as a value that is not a Restate definition, or two services with one name | `failed`, `invalid-manifest`, `services: cannot be built into a Restate endpoint (<error>)` |
 | A manifest with services, when the loader is not given the endpoint builder | `failed`, `invalid-manifest`, labeled `add-on services (orchestrator fault):` |
