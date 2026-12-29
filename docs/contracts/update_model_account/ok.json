@@ -1,0 +1,31 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan",
+      "identity": "Retired ChatGPT plan",
+      "status": "archived"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"profileId\":\"chatgpt-plan\",\"identity\":\"Retired ChatGPT plan\",\"revision\":2,\"agent\":\"codex\",\"provider\":\"openai\",\"authMode\":\"codex-subscription\",\"profileStatus\":\"archived\",\"account\":{\"readiness\":\"unknown\",\"failureCode\":\"profile_disabled\"}}"
+      }
+    ],
+    "structuredContent": {
+      "profileId": "chatgpt-plan",
+      "identity": "Retired ChatGPT plan",
+      "revision": 2,
+      "agent": "codex",
+      "provider": "openai",
+      "authMode": "codex-subscription",
+      "profileStatus": "archived",
+      "account": {
+        "readiness": "unknown",
+        "failureCode": "profile_disabled"
+      }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 // The `structuredContent` shapes of the six model setup tools (AII-2520), of
-// `get_chatgpt_plan_status` and of `add_model_account`. This module has no Restate import (docs/mcp-server.md
+// `get_chatgpt_plan_status`, of `add_model_account` and of `update_model_account`. This module has no Restate import (docs/mcp-server.md
 // § "A tool that code calls"), so it declares its own backend enum rather than importing
 // `modelSettingsBackendSchema` from `src/restate/model-settings.ts`, which imports the SDK.
 import { z } from "zod";
@@ -68,7 +68,7 @@ export const ChatGptPlanStatusAnswerSchema = z.object({
   lastRefresh: z.string(),
 });
 
-/** `add_model_account`: the fields a caller uses; the answer carries more. */
+/** `add_model_account` and `update_model_account`: the fields a caller uses; the answer carries more. */
 export const AddModelAccountAnswerSchema = z.looseObject({
   profileId: z.string(),
   identity: z.string(),

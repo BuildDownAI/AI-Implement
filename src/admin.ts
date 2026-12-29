@@ -4653,7 +4653,7 @@ function handleChatGptPairingMint(req: http.IncomingMessage, res: http.ServerRes
 // Account mutations share references across profiles. Read and validate bodies before
 // joining this queue so incomplete or disconnected requests cannot hold the lock.
 let modelAccountMutation: Promise<unknown> = Promise.resolve();
-function mutateModelAccounts(operation: () => Promise<void>): Promise<void> {
+function mutateModelAccounts<T>(operation: () => Promise<T>): Promise<T> {
   const next = modelAccountMutation.then(operation);
   modelAccountMutation = next.catch(() => {});
   return next;
@@ -4813,21 +4813,25 @@ export function createModelAccountAction(body: Record<string, unknown>, deps: Ad
 async function handlePatchModelAccount(req: http.IncomingMessage, res: http.ServerResponse, profileId: string, deps: AdminDeps): Promise<void> {
   const body = await readJsonObject(req, res);
   if (!body) return;
+  const result = await patchModelAccountAction(profileId, body, deps);
+  json(res, result.status, result.body);
+}
+
+export async function patchModelAccountAction(
+  profileId: string, body: Record<string, unknown>, deps: AdminDeps,
+): Promise<{ status: number; body: Record<string, unknown> }> {
   const extra = unsupportedKeys(body, ACCOUNT_WRITE_FIELDS.filter((f) => f !== "profileId"));
   if (extra.length > 0) {
-    json(res, 400, { error: `unsupported field(s): ${extra.join(", ")}. Account writes carry metadata and a protected credentialRef, never credential values` });
-    return;
+    return { status: 400, body: { error: `unsupported field(s): ${extra.join(", ")}. Account writes carry metadata and a protected credentialRef, never credential values` } };
   }
   return mutateModelAccounts(async () => {
     const head = getAccountProfile(profileId);
     if (!head) {
-      json(res, 404, { error: "account profile not found" });
-      return;
+      return { status: 404, body: { error: "account profile not found" } };
     }
     // Only the body: an existing alias can still be renamed, disabled or detached.
     if (claimsAdoptedRef(profileId, body.credentialRef)) {
-      json(res, 409, { error: OPENROUTER_ADOPTED_REF_RESERVED });
-      return;
+      return { status: 409, body: { error: OPENROUTER_ADOPTED_REF_RESERVED } };
     }
     const merged: Record<string, unknown> = {
       identity: head.identity,
@@ -4847,24 +4851,11 @@ async function handlePatchModelAccount(req: http.IncomingMessage, res: http.Serv
       const destinationChanged = merged.provider !== head.provider || merged.authMode !== head.authMode;
       const stored = binding || getDb().prepare("SELECT 1 FROM model_protected_secrets WHERE secret_ref = ?").get(merged.credentialRef);
       if ((destinationChanged && stored) || (binding && binding.destination !== `${merged.provider}/${merged.authMode}`)) {
-        json(res, 409, { error: "remove the stored key first before changing its destination" });
-        return;
+        return { status: 409, body: { error: "remove the stored key first before changing its destination" } };
       }
     }
-    saveAccountWrite(res, deps, profileId, head.revision + 1, merged, 200);
+    return saveAccountWriteAction(deps, profileId, head.revision + 1, merged, 200);
   });
-}
-
-function saveAccountWrite(
-  res: http.ServerResponse,
-  deps: AdminDeps,
-  profileId: string,
-  revision: number,
-  fields: Record<string, unknown>,
-  okStatus: number,
-): void {
-  const result = saveAccountWriteAction(deps, profileId, revision, fields, okStatus);
-  json(res, result.status, result.body);
 }
 
 function saveAccountWriteAction(

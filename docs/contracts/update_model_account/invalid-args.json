@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {
+      "profileId": "chatgpt-plan",
+      "status": "archived",
+      "credentialRef": "model-account:chatgpt-plan"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "400 {\"code\":400,\"message\":\"Failed to deserialize input: [\\n  {\\n    \\\"code\\\": \\\"unrecognized_keys\\\",\\n    \\\"keys\\\": [\\n      \\\"credentialRef\\\"\\n    ],\\n    \\\"path\\\": [\\n      \\\"args\\\"\\n    ],\\n    \\\"message\\\": \\\"Unrecognized key: \\\\\\\"credentialRef\\\\\\\"\\\"\\n  }\\n]\",\"source\":\"invocation\"}"
+      }
+    ],
+    "isError": true
+  }
+}

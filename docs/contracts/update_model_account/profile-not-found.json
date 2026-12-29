@@ -1,0 +1,24 @@
+{
+  "request": {
+    "args": {
+      "profileId": "unknown-account",
+      "status": "archived"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"status\":404,\"body\":{\"error\":\"account profile not found\"}}"
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 404,
+        "error": "account profile not found"
+      }
+    }
+  }
+}

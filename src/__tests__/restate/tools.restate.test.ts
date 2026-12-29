@@ -71,6 +71,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
       profileId: "grant-test", identity: "operator", agent: "claude",
       provider: "openrouter", authMode: "openrouter-api-key",
     };
+    case "update_model_account": return { profileId: "grant-test", status: "active" };
     case "set_project_stage": return { teamKey: "BDS", stage: "implementation" };
     case "set_kg_graph_source": return { source: "sidecar" };
     case "deliver_github_webhook": return { event: "pull_request", deliveryId: "grant-test-delivery", payload: {} };
@@ -639,7 +640,7 @@ describe("orchestratorTools (Restate)", () => {
     // Only the project tools are reachable with the projects grant.
     for (const { name } of admins.filter((handler) => !["set_project_agent_mode", "set_project_execution_mode", "apply_creation_settings",
       "get_project_stage_settings", "set_project_stage", "set_model_settings", "set_ab_test_share", "add_project", "create_issue", "update_project_settings",
-      "get_chatgpt_plan_status", "add_model_account"].includes(handler.name))) {
+      "get_chatgpt_plan_status", "add_model_account", "update_model_account"].includes(handler.name))) {
       const result = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", name, {
         caller: serviceCaller({ grants: ["projects"] }), args: adminToolArgs(name, args),
       });
