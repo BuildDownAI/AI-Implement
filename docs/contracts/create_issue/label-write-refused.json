@@ -1,0 +1,25 @@
+{
+  "request": {
+    "args": {
+      "teamKey": "CREATETEAM",
+      "title": "Create one issue",
+      "body": "Body text."
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "label-write-refused: Linear refused to create label \"AI-Implement\" on team CREATETEAM: not allowed to take action A possible cause: the Linear app is not a member of the team. Add the app to the team's members in Linear, then call again with a new Idempotency-Key. No issue was created."
+      }
+    ],
+    "isError": true,
+    "structuredContent": {
+      "refused": {
+        "status": 409,
+        "error": "label-write-refused"
+      }
+    }
+  }
+}

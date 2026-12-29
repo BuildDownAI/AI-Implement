@@ -114,6 +114,7 @@ import {
   type UpdateProjectSettingsPatch,
 } from "../admin.js";
 import { providerConfigFromEnv, ProviderRegistry } from "../providers/index.js";
+import { LinearLabelWriteError } from "../providers/linear.js";
 import { PickupLabelCaseError } from "../providers/types.js";
 import { dispatchGitHubEvent, type GitHubEventDependencies } from "../webhook.js";
 
@@ -2621,7 +2622,13 @@ export const CreateIssueArgsSchema = z.object({
 }).strict();
 
 export const CREATE_ISSUE_DESCRIPTION =
-  "Create one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it (admin role; Linear projects only). Refusals: `mapping-not-found` (unknown teamKey, 404) and `tracker-not-supported` (a Jira or filesystem project, 400). Answers `{ identifier, url }` as `structuredContent` and as JSON text. `pickup-label-case-mismatch` (409): the only usable pickup label differs in case, so no issue is created; fix the label, then retry with a new Idempotency-Key. A failed create is 'not confirmed': Linear can create the issue and then fail to answer.";
+  "Create one top-level issue in a Linear project's team, carrying the pickup label, so the next poll dispatches a job on it (admin role; Linear projects only). Refusals: `mapping-not-found` (unknown teamKey, 404) and `tracker-not-supported` (a Jira or filesystem project, 400). Answers `{ identifier, url }` as `structuredContent` and as JSON text. `pickup-label-case-mismatch` (409): the only usable pickup label differs in case, so no issue is created; fix the label, then retry with a new Idempotency-Key. `label-write-refused` (409): Linear refused to create the pickup label, so no issue is created; add the Linear app to the team's members, then retry with a new Idempotency-Key. A failed create is 'not confirmed': Linear can create the issue and then fail to answer.";
+
+/** The journaled `create-issue` result. An entry journaled before `message` holds the label-case text in `refused`. */
+type CreateIssueStep =
+  | (CreateIssueAnswer & { refused?: never })
+  | { refused: "pickup-label-case-mismatch" | "label-write-refused"; message: string }
+  | { refused: string; message?: never };
 
 export const createIssueTool = tool(
   {
@@ -2651,10 +2658,10 @@ export const createIssueTool = tool(
         content: [{ type: "text", text: "tracker-not-supported" }],
       };
     }
-    // The side effect is journaled so a replay does not create a second issue. The label-case
-    // refusal is returned as a value; any other throw leaves the step, and the wrapper turns it
-    // into `isError` text with no structured answer.
-    const created = await ctx.run("create-issue", async () => {
+    // The side effect is journaled so a replay does not create a second issue. The label-case and
+    // label-write refusals are returned as values; any other throw leaves the step, and the wrapper
+    // turns it into `isError` text with no structured answer.
+    const created = await ctx.run("create-issue", async (): Promise<CreateIssueStep> => {
       const provider = await providerRegistryForTools().forMapping(mapping);
       if (!provider.createIssue) throw new Error("The project's ticketing provider cannot create an issue");
       try {
@@ -2662,15 +2669,20 @@ export const createIssueTool = tool(
         // Only these two fields leave the step: `id` is internal.
         return { identifier: issue.identifier, url: issue.url };
       } catch (error) {
-        if (error instanceof PickupLabelCaseError) return { refused: error.message };
+        if (error instanceof PickupLabelCaseError) return { refused: "pickup-label-case-mismatch", message: error.message };
+        if (error instanceof LinearLabelWriteError) return { refused: "label-write-refused", message: error.message };
         throw error;
       }
     }, { maxRetryAttempts: 1 });
-    if ("refused" in created) {
+    if (created.refused !== undefined) {
+      const code = created.message === undefined ? "pickup-label-case-mismatch" : created.refused;
+      const remedy = code === "label-write-refused"
+        ? " A possible cause: the Linear app is not a member of the team. Add the app to the team's members in Linear, then call again with a new Idempotency-Key. No issue was created."
+        : "";
       return {
         isError: true,
-        structuredContent: refusalDetail(409, { error: "pickup-label-case-mismatch" }),
-        content: [{ type: "text", text: `pickup-label-case-mismatch: ${created.refused}` }],
+        structuredContent: refusalDetail(409, { error: code }),
+        content: [{ type: "text", text: `${code}: ${created.message ?? created.refused}${remedy}` }],
       };
     }
     const answer = { identifier: created.identifier, url: created.url } satisfies CreateIssueAnswer;
