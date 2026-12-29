@@ -35,6 +35,8 @@ const CALLBACK_PATH = "/auth/callback";
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 const HTTP_TIMEOUT_MS = 15_000;
 const DISCONNECT_HINT = "Revocation was not confirmed. You can disconnect the app in ChatGPT settings.";
+export const ADMIN_STEP_HINT =
+  "A team or business ChatGPT plan needs an admin step first. A global admin sets Global Admin Console → External access → All Open Source Software (OSS) → Use ChatGPT plan to Allowed.";
 
 export interface LoginDeps {
   fetch: typeof fetch;
@@ -263,7 +265,7 @@ function startListener(port: number, expectedState: string): Promise<Listener> {
       const addr = server.address();
       const bound = typeof addr === "object" && addr ? addr.port : port;
       timer = setTimeout(() => {
-        abort(new SignInError("timed out waiting for the browser sign-in (10 minutes)"));
+        abort(new SignInError(`timed out waiting for the browser sign-in (10 minutes) ${ADMIN_STEP_HINT}`));
         close();
       }, LOGIN_TIMEOUT_MS);
       callback.then(close, close);
@@ -319,7 +321,7 @@ export async function login(recordPath: string, deps: LoginDeps): Promise<void> 
 
     const query = await listener.callback;
     // The listener only resolves for a request whose state matches, so no state check is needed here.
-    if (query.has("error")) throw new SignInError(`sign-in failed: ${safeCode(query.get("error"))}`);
+    if (query.has("error")) throw new SignInError(`sign-in failed: ${safeCode(query.get("error"))} ${ADMIN_STEP_HINT}`);
     const code = query.get("code");
     if (!code) throw new SignInError("callback has no authorization code");
     const issued = query.get("client_id");

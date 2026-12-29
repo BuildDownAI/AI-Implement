@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "
 import { get } from "node:http";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { main } from "../chatgpt-plan-login.js";
+import { ADMIN_STEP_HINT, main } from "../chatgpt-plan-login.js";
 import type { LoginDeps } from "../chatgpt-plan-login.js";
 import { parseChatGptPlanRecord } from "../chatgpt-plan-token.js";
 import { fakeFetch, type FakeFetch } from "./helpers/fake-fetch.js";
@@ -231,6 +231,13 @@ describe("login", () => {
     expect(readdirSync(dir)).toEqual(["host-id"]);
   });
 
+  it("rejects a callback error and names the admin step", async () => {
+    const scenario: Scenario = { callback: (q) => new URLSearchParams({ state: q.get("state")!, error: "access_denied" }) };
+    expect(await main(["login", "--record", record], harness(scenario))).toBe(1);
+    expect(err).toEqual([`error: sign-in failed: access_denied ${ADMIN_STEP_HINT}`]);
+    expect(existsSync(record)).toBe(false);
+  });
+
   it("rejects a changed client id and a changed sub on reauth, leaving the file untouched", async () => {
     await main(["login", "--record", record], harness());
     const before = readFileSync(record, "utf8");
@@ -277,7 +284,7 @@ describe("login", () => {
     await vi.waitFor(() => expect(port).not.toBe(""));
     await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
     expect(await p).toBe(1);
-    expect(err.join("\n")).toMatch(/timed out/);
+    expect(err).toEqual([`error: timed out waiting for the browser sign-in (10 minutes) ${ADMIN_STEP_HINT}`]);
     vi.useRealTimers();
     await expect(
       new Promise((res, rej) => get(`http://127.0.0.1:${port}/auth/callback`, res).on("error", rej)),

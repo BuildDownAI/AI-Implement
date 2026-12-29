@@ -8,6 +8,18 @@ Use it to connect your own ChatGPT plan to the `codex-subscription` mode. It fol
 
 **Scope limit ([ADR 041](adr/041-codex-uses-chatgpt-plan-tokens-from-one-refresher.md)).** This is for personal and self-hosted use of your own plan. Do not use it to pool, share, or resell plan access.
 
+## Before you start: a team or business plan
+
+A team or business ChatGPT plan needs an admin step first. A global admin sets Global Admin Console → External access → All Open Source Software (OSS) → Use ChatGPT plan to Allowed.
+
+Until that is done, OpenAI refuses the sign-in with:
+
+> Your organization restricts access to this open-source app. Ask your admin to review Global Admin Console → External access → All Open Source Software (OSS) → Use ChatGPT plan.
+
+Only a global admin of the ChatGPT organization can change the setting, and a workspace owner is not always a global admin. OpenAI's help page, [Using your ChatGPT plan in other apps and sites](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites), names the same setting as **Tenant settings > External access**; the refusal text above calls it **Global Admin Console → External access**. The orchestrator cannot read or change this setting.
+
+The helper prints this sentence after `sign-in failed: <code>` and after the 10-minute timeout, because it is not known which of the two the refusal causes.
+
 ## The 127.0.0.1 rule
 
 OpenAI redirects the browser to `http://127.0.0.1:<port>/auth/callback` (default port 1455). The browser and the command must run on the same machine, so a remote orchestrator cannot receive the callback. Sign in on a laptop, then import the record. The command prints the authorize URL as well as opening it, in case no browser opens. It gives up after 10 minutes. `--port <n>` changes the port; the same value is used for the authorize and token calls.
