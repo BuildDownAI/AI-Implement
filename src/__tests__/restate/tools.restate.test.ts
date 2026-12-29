@@ -33,6 +33,7 @@ import { orchestratorTools, tool, setGithubWebhookToolDeps, setOpenRouterCostCre
 import type { ReviewFixAttemptsFacade, ReviewFixAttemptDetail } from "../../admin.js";
 import type { SelfDeployRecord, SelfDeployStartResult, SelfDeployStatus } from "../../restate/self-deploy.js";
 import { serviceCaller, systemCaller, type Caller } from "../../mcp-identity.js";
+import { LinearGraphQLError, LinearLabelWriteError } from "../../providers/linear.js";
 import { PickupLabelCaseError } from "../../providers/types.js";
 import * as dedup from "../../dedup.js";
 import { initDispatchBreakerTable } from "../../dispatch-breaker.js";
@@ -697,6 +698,36 @@ describe("orchestratorTools (Restate)", () => {
       const first = await callService<ToolCallResult & { structuredContent?: unknown }>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
       expect(first.isError).toBe(true);
       expect(first.structuredContent).toEqual({ refused: { status: 409, error: "pickup-label-case-mismatch" } });
+      const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(second).toEqual(first);
+      expect(creates).toBe(1);
+    } finally {
+      setProviderRegistry(null);
+    }
+  });
+
+  it.each(VARIANTS.map(([label]) => label))("create_issue keeps a label-write refusal for its key (%s)", async (label) => {
+    const env = environments.get(label)!;
+    let creates = 0;
+    const provider = makeProvider({
+      createIssue: async () => {
+        creates += 1;
+        throw new LinearLabelWriteError(
+          "AI-Implement", "BDS", new LinearGraphQLError("issueLabelCreate", "not allowed to take action"),
+        );
+      },
+    });
+    setProviderRegistry(makeRegistry({ provider }));
+    try {
+      const body = {
+        caller: serviceCaller({ grants: ["projects"] }),
+        args: { teamKey: "BDS", title: "Refusal test", body: "" },
+      };
+      const headers = { "idempotency-key": `create-issue-label-write-${label}` };
+      const first = await callService<ToolCallResult & { structuredContent?: unknown }>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
+      expect(first.isError).toBe(true);
+      expect(first.structuredContent).toEqual({ refused: { status: 409, error: "label-write-refused" } });
+      expect(first.content?.[0]?.text).toBe('label-write-refused: Linear refused to create label "AI-Implement" on team BDS: not allowed to take action A possible cause: the Linear app is not a member of the team. Add the app to the team\'s members in Linear, then call again with a new Idempotency-Key. No issue was created.');
       const second = await callService<ToolCallResult>(env.baseUrl(), "orchestratorTools", "create_issue", body, headers);
       expect(second).toEqual(first);
       expect(creates).toBe(1);

@@ -68,6 +68,7 @@ import { KG_REFRESH_RUNNER_STEPS } from "../restate/kg-refresh-types.js";
 import { discoverTools, tryDiscoverTools, callTool, callToolAsSystem, toolCatalog, toolIsDiscovered, toolOperation, resetToolOperationCache, toolAllowsCaller } from "../restate/tools-client.js";
 import { setDeployHold, clearDeployHold } from "../deploy-hold.js";
 import { serviceCaller, type Caller } from "../mcp-identity.js";
+import { LinearGraphQLError, LinearLabelWriteError } from "../providers/linear.js";
 import { PickupLabelCaseError } from "../providers/types.js";
 import { setKgMemoryProvider } from "../kg-provider.js";
 import type { MemoryProvider } from "../kg-provider.js";
@@ -2970,7 +2971,42 @@ describe("migrated write handlers (AII-713)", () => {
         caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
       });
       expect(runCalls).toHaveLength(1);
-      expect(runCalls[0].result).toEqual({ refused: error.message });
+      expect(runCalls[0].result).toEqual({ refused: "pickup-label-case-mismatch", message: error.message });
+      expect(result).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 409, error: "pickup-label-case-mismatch" } },
+        content: [{ type: "text", text: `pickup-label-case-mismatch: ${error.message}` }],
+      });
+    });
+
+    it("answers a refused label creation as a structured refusal returned from the step", async () => {
+      const error = new LinearLabelWriteError(
+        "AI-Implement", "TEAM", new LinearGraphQLError("issueLabelCreate", "not allowed to take action"),
+      );
+      useProvider(makeProvider({ createIssue: vi.fn(async () => { throw error; }) }));
+      const runCalls: RunCall[] = [];
+      const result = await createIssueTool(fakeContext("create_issue", runCalls), {
+        caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
+      });
+      expect(runCalls).toHaveLength(1);
+      expect(runCalls[0].name).toBe("create-issue");
+      expect(runCalls[0].options).toEqual({ maxRetryAttempts: 1 });
+      expect(runCalls[0].result).toEqual({ refused: "label-write-refused", message: error.message });
+      expect(result).toEqual({
+        isError: true,
+        structuredContent: { refused: { status: 409, error: "label-write-refused" } },
+        content: [{ type: "text", text: 'label-write-refused: Linear refused to create label "AI-Implement" on team TEAM: not allowed to take action A possible cause: the Linear app is not a member of the team. Add the app to the team\'s members in Linear, then call again with a new Idempotency-Key. No issue was created.' }],
+      });
+    });
+
+    it("reads a step journaled with only the refusal text as the label-case refusal", async () => {
+      const error = new PickupLabelCaseError("AI-Implement", "ai-implement");
+      useProvider(makeProvider());
+      const ctx = fakeContext("create_issue");
+      vi.spyOn(ctx, "run").mockImplementation((() => Promise.resolve({ refused: error.message })) as unknown as typeof ctx.run);
+      const result = await createIssueTool(ctx, {
+        caller: admin, args: { teamKey: "TEAM", title: "Title", body: "Body" },
+      });
       expect(result).toEqual({
         isError: true,
         structuredContent: { refused: { status: 409, error: "pickup-label-case-mismatch" } },

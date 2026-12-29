@@ -274,6 +274,29 @@ describe("create_issue", () => {
     checkExchange("create_issue", "pickup-label-case-mismatch", recorded);
   });
 
+  it("records a refused label creation, with no issue mutation route", async () => {
+    config.upsertMapping("CREATETEAM", makeMapping({
+      teamKey: "CREATETEAM", owner: "BuildDownAI", repo: "create-issue-fixture",
+      ticketingProvider: "linear", ticketingConfig: { kind: "linear" },
+    }));
+    await configureLinear();
+    const recorded = await recordExchange("create_issue", { args }, {
+      scope: "orchestrator:projects",
+      routes: {
+        "POST /graphql": [
+          { json: { data: { teams: { nodes: [{ id: "team-create", key: "CREATETEAM" }] } } } },
+          { json: { data: { issueLabels: { nodes: [] } } } },
+          { json: { errors: [{ message: "not allowed to take action" }] } },
+        ],
+      },
+    });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toBe('label-write-refused: Linear refused to create label "AI-Implement" on team CREATETEAM: not allowed to take action A possible cause: the Linear app is not a member of the team. Add the app to the team\'s members in Linear, then call again with a new Idempotency-Key. No issue was created.');
+    expectStructuredRefusal(recorded, 409, "label-write-refused");
+    checkExchange("create_issue", "label-write-refused", recorded);
+  });
+
   it("records an unknown project as refused, with no Linear route", async () => {
     const recorded = await recordExchange("create_issue", { args: { ...args, teamKey: "ABSENT" } }, {
       scope: "orchestrator:projects",
