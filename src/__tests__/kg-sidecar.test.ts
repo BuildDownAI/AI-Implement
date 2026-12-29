@@ -976,6 +976,35 @@ describe("stored graph configuration", () => {
     } finally { await sidecar.stop(); }
   });
 
+  it("base-only starts the child in password mode with no token", async () => {
+    const { modules: { kg, sidecar: module } } = await storedFixture();
+    vi.stubEnv("KG_STARDOG_ENDPOINT", "https://stardog.example");
+    vi.stubEnv("KG_STARDOG_USER", "kg-user");
+    vi.stubEnv("KG_STARDOG_PASSWORD", "password-sentinel");
+    vi.stubEnv("KG_STARDOG_RUN_TOKEN", undefined);
+    kg.setStardogValues({ db: "stored-db", namespace: "https://stored.example/", token: "" });
+    const kgDir = makeKgDir();
+    touch(join(kgDir, ".base-only"));
+    writeScript(join(kgDir, "start.sh"), "sleep 60");
+    let env: NodeJS.ProcessEnv | undefined;
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    const sidecar = new module.KgSidecar({ kgDir }, {
+      httpGet: async () => true,
+      spawn: (cmd, args, opts) => {
+        env = (opts as { env: NodeJS.ProcessEnv }).env;
+        return testSpawn(cmd, args, opts);
+      },
+    });
+    try {
+      await sidecar.start();
+      expect(env).toMatchObject({ KG_STARDOG_ENDPOINT: "https://stardog.example",
+        KG_STARDOG_USER: "kg-user", KG_STARDOG_PASSWORD: "password-sentinel" });
+      expect(env?.KG_STARDOG_RUN_TOKEN).toBeUndefined();
+      expect(process.env.KG_SIDECAR_URL).toBeDefined();
+      expect(JSON.stringify(logs.mock.calls)).not.toContain("password-sentinel");
+    } finally { await sidecar.stop(); }
+  });
+
   it.each(["db", "namespace", "token", "unreadable"] as const)("base-only skips spawn and probing without %s", async (missing) => {
     const { modules: { kg, sidecar: module } } = await storedFixture();
     kg.setStardogValues({

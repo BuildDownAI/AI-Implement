@@ -82,12 +82,20 @@ The container runs as the unprivileged `node` user.
 ## Serving from a remote store
 
 Base refresh publication runs on the orchestrator in `KgRefresh`: upload package,
-import through the stored `kg_stardog_run_platform` (default
-`https://app.stardog.run`, distinct from the console), wait for the replayable SSE
-terminal event, verify the alias triple count, then record the baseline. Clean
-runs and accepted holds use the same saved steps. The runner never receives the
-Stardog token. Import replaces the old graph first: a failed import leaves no
-good graph until a new import passes; the previous baseline remains unchanged.
+import it, verify the count, then record the baseline. Clean runs and accepted
+holds use the same saved steps. The runner never receives the Stardog token.
+Import replaces the old graph first: a failed import leaves no good graph until
+a new import passes; the previous baseline remains unchanged.
+
+The import has two paths. **Token mode** imports through the stored
+`kg_stardog_run_platform` (default `https://app.stardog.run`, distinct from the
+console), waits for the replayable SSE terminal event, and verifies the alias
+triple count. **Password mode** loads the package straight into the database
+with the Graph Store protocol: one `CLEAR SILENT ALL` update, then one `PUT` per
+distinct graph (entries that share a graph travel in one request), with no
+platform request and no event wait, and verifies with
+the dataset `tag:stardog:api:context:all`. See
+[kg-architecture](kg-architecture.md) § The two Stardog import paths.
 
 
 The KG page (`/admin#kg-pipelines`) is the home of the Stardog values; the image
@@ -100,12 +108,31 @@ customer KG repo is needed.
 | `KG_STARDOG_RUN_TOKEN` | Access token, passed to the sidecar without logging it. |
 | `KG_STARDOG_DB` | Database name. |
 | `KG_STARDOG_RUN_ENDPOINT` | SPARQL endpoint URL. |
-| `KG_STARDOG_DATASET` | Fallback dataset sent as `default-graph-uri`, used only when no graph name is stored. A stored graph name derives the dataset. |
+| `KG_STARDOG_DATASET` | Token mode only: fallback dataset sent as `default-graph-uri`, used only when no graph name is stored. A stored graph name derives the dataset. In password mode the dataset is `tag:stardog:api:context:all`. |
 | `KG_STARDOG_RUN_CONSOLE` | Endpoint console URL. |
 | `KG_NAMESPACE` | Graph IRI namespace; a nonempty value takes precedence over `sources.yml`, including for the boot probe. |
+| `KG_STARDOG_ENDPOINT` | Password mode: the query address, an `https:` URL. |
+| `KG_STARDOG_USER` | Password mode: a Stardog user. |
+| `KG_STARDOG_PASSWORD` | Password mode: that user's password. |
+
+**Password mode** is on when `KG_STARDOG_ENDPOINT`, `KG_STARDOG_USER` and
+`KG_STARDOG_PASSWORD` are all nonempty after a trim; otherwise the token path
+applies. The three are read at each call, never stored, and have no admin field.
+In password mode the orchestrator sends HTTP basic authentication to
+`<KG_STARDOG_ENDPOINT>/<database>/query`, makes no console call, does not use the
+access token to sign in, and uses the dataset `tag:stardog:api:context:all`,
+whatever the graph name. The database is still the `kg_stardog_db` row. The kit
+import needs a person's API token, so password mode loads the package directly
+instead: one `CLEAR SILENT ALL`, then one `PUT` per distinct graph to
+`<KG_STARDOG_ENDPOINT>/<database>?graph=<graph>` — entries that share a graph
+travel in one request, because a `PUT` replaces the whole graph — with
+`data/cards.nt` loaded into `tag:builddown:kg:cards`. The database must hold this package only, because
+the clear removes everything in it. The sidecar start, source switch and graph
+count checks described below accept either a stored token or password mode.
 
 `src/kg-graph-source.ts` holds the stored values the sidecar reads at start. The
-environment above seeds them at first boot only. From then on, change the
+environment above, except the three password-mode variables, seeds them at first
+boot only. From then on, change the
 database, endpoint, console, import-host and token values on the KG page. The graph
 source itself is the image, not a page setting; see
 [kg-architecture.md](kg-architecture.md#graph-source-types). The non-secret Stardog
@@ -120,8 +147,8 @@ The page's **Graph source** card sets the namespace and graph name, plus two
 rows seeded once by `KG_CODE_REPO` and `KG_GRAPH_LABEL`: `kg_code_repo` (an `owner/name` GitHub
 repository) and `kg_graph_label` (free text, at most 200 characters). Namespace
 and graph name use the shared `kg_namespace` and `kg_graph_name` rows;
-`KG_NAMESPACE` seeds `kg_namespace` at first boot, and a stored graph name
-derives the Stardog dataset. The sidecar reads Namespace and Graph name when it
+`KG_NAMESPACE` seeds `kg_namespace` at first boot, and in token mode a stored
+graph name derives the Stardog dataset. The sidecar reads Namespace and Graph name when it
 starts. Select the graph source again, or restart the orchestrator, to apply a
 change to them. A change to KG code repo or Graph label applies at the next orchestrator restart.
 When no code repo row exists, boot first tries `KG_CODE_REPO`, then carries over
@@ -165,14 +192,17 @@ query, the save and the restart — so no query is billed and nothing changes. O
 `stardog_run` first refuses with `no-stardog-query-code` if the image lacks
 `kg_query/stardog_search.py`. Deploy an orchestrator image built from a newer base
 KG repository. That refusal also runs before checking values or billing a query.
-Missing Database, Namespace or token returns `stardog-values-missing` with “Enter
+Missing Database, Namespace or credential (a stored token or password mode)
+returns `stardog-values-missing` with “Enter
 Database, Namespace and the token, then save.” A source change is a deploy of the
 other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
 
-On the Stardog image with query code and values present, it sends one real COUNT query with the
-stored values (`src/stardog-client.ts`: the console `POST /api/token` exchange,
-then the edge's `/edge/token`), retrying for up to 6 minutes because a sleeping
-endpoint takes 2–5 minutes to wake. Only a passing test saves the row and restarts
+On the Stardog image with query code and values present, it sends one real COUNT query
+(`src/stardog-client.ts`: in token mode the console `POST /api/token` exchange,
+then the edge's `/edge/token`, with the stored values; in password mode basic
+authentication at the query address), retrying for up to 6 minutes because a sleeping
+endpoint takes 2–5 minutes to wake. In password mode, a query address that is not a
+valid HTTPS URL stops the test at once. Only a passing test saves the row and restarts
 the sidecar. A failing test changes nothing. `sidecar` saves and restarts with no
 test, and is refused with `no-sidecar-graph` on the Stardog image. That refusal
 carries the message “This image has no local graph. Stardog is the only graph
@@ -215,11 +245,12 @@ is a 400).
 
 The token is encrypted in `model_protected_secrets` at
 `kg-store:stardog-run-token`, with reference-bound authentication. The public
-getter exposes only `tokenSet`; missing or rotated `RUNNER_TOKEN_SECRET` makes
+getter exposes `tokenSet`, never the token; missing or rotated `RUNNER_TOKEN_SECRET` makes
 it false. Token updates fail explicitly when encryption or storage fails, and
 roll back accompanying field changes. An empty token clears it. The child-env
 builder exposes the decrypted token and must never be logged or returned to a
-client. The dataset comes from the graph name: a stored name produces
+client. In password mode the dataset is `tag:stardog:api:context:all`. In token
+mode it comes from the graph name: a stored name produces
 `tag:stardog:kit:alias:<name>` with hyphens replaced by underscores; only when no
 graph name is set does `KG_STARDOG_DATASET` apply. There is no dataset settings
 row, and the KG page sends no dataset field.

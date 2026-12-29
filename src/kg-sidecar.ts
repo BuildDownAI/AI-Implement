@@ -152,7 +152,7 @@ export class KgSidecar {
       } catch { /* Older images may lack the receipt. */ }
       try {
         const values = getStardogValues();
-        if (!values.db || !values.namespace || !values.tokenSet) return;
+        if (!values.db || !values.namespace || !values.credentialSet) return;
       } catch { return; }
     }
 

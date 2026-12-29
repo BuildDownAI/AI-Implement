@@ -19,7 +19,7 @@
 import { readFile, stat, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import type { StardogClient, StardogTarget } from "../stardog-client.js";
+import { isStardogConfigFailure, type StardogClient, type StardogTarget } from "../stardog-client.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
 import { isDeepStrictEqual } from "node:util";
 import { recordUsage, type RecordedUsage } from "../agent-usage.js";
@@ -76,6 +76,11 @@ export const STARDOG_READY_BUDGET_MS = 10 * 60 * 1000;
 /** Keep the fixed poll interval explicit: the SDK otherwise caps it at ten seconds. */
 export function stardogWaitOptions(pollMs: number, maxRetryDuration = 20 * 60 * 1000) {
   return { maxRetryDuration, initialRetryInterval: pollMs, maxRetryInterval: pollMs, retryIntervalFactor: 1 };
+}
+
+/** Call inside the `ctx.run` callback: outside it, the retries have already run. */
+function stardogStepError(err: unknown): unknown {
+  return err instanceof Error && isStardogConfigFailure(err) ? new restate.TerminalError(err.message) : err;
 }
 
 const GHA_EXECUTION_MODE = "github-actions";
@@ -1142,12 +1147,9 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           await ctx.run("stardog-ready", async () => {
             if (!deps.stardog) throw new restate.TerminalError("Stardog client is not configured");
             try {
-              await deps.stardog.ready();
+              await deps.stardog.ready(stardogTarget);
             } catch (err) {
-              if (err instanceof Error && err.message === "Stardog Run token is not set") {
-                throw new restate.TerminalError(err.message);
-              }
-              throw err;
+              throw stardogStepError(err);
             }
           }, stardogWaitOptions(deps.stardogPollMs ?? 30_000, deps.stardogReadyBudgetMs ?? STARDOG_READY_BUDGET_MS));
           ctx.set("step", "stardog-import");
@@ -1178,17 +1180,25 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           const importStarted = await ctx.date.now();
           ctx.set("step", "stardog-wait");
           const event = await ctx.run("stardog-wait", async () => {
-            const result = await deps.stardog!.readEvents(imported.kitId, imported.publishId, { maxMs: 4 * 60 * 1000 });
-            if (result === null) throw new Error("Stardog import has no end event yet");
-            return result;
+            try {
+              const result = await deps.stardog!.readEvents(imported.kitId, imported.publishId, { maxMs: 4 * 60 * 1000 });
+              if (result === null) throw new Error("Stardog import has no end event yet");
+              return result;
+            } catch (err) {
+              throw stardogStepError(err);
+            }
           }, stardogWaitOptions(deps.stardogPollMs ?? 30_000, deps.stardogWaitBudgetMs));
           if (event !== "done") throw new Error(event.failed);
           ctx.console.log(`stardog import done in ${((await ctx.date.now()) - importStarted) / 1000} s`);
           ctx.set("step", "stardog-verify");
           const count = await ctx.run("stardog-verify", async () => {
-            const actual = await deps.stardog!.countTriples(imported.target);
-            if (actual !== imported.expectedTriples) throw new Error(`Stardog triples ${actual} (expected ${imported.expectedTriples})`);
-            return actual;
+            try {
+              const actual = await deps.stardog!.countTriples(imported.target);
+              if (actual !== imported.expectedTriples) throw new Error(`Stardog triples ${actual} (expected ${imported.expectedTriples})`);
+              return actual;
+            } catch (err) {
+              throw stardogStepError(err);
+            }
           }, { maxRetryAttempts: 3 });
           ctx.console.log(`stardog triples ${count} (expected ${imported.expectedTriples})`);
         } catch (err) {

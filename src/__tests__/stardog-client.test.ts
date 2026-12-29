@@ -1,8 +1,8 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testDir } from "./helpers/test-dir.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fakeFetch, hangUntilAborted, stubAbortTimeout } from "./helpers/fake-fetch.js";
+import { fakeFetch, hangUntilAborted, stubAbortTimeout, type FetchCall } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
 const CONSOLE = "https://console.stardog.run";
@@ -731,5 +731,588 @@ describe("Stardog import client", () => {
     const fake = routes({ "POST /voicebox/kits/import": { status: 500, text: `Authorization: Bearer ${TOKEN}` } });
     await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
       .rejects.toThrow("Stardog Run import answered HTTP 500");
+  });
+});
+
+describe("Stardog password mode", () => {
+  const QUERY_ADDRESS = "https://builddown-dev.stardog.example";
+  const USER = "tenant-user";
+  const PASSWORD = "SENTINEL-stardog-password";
+  const basic = (user: string, password: string) => `Basic ${Buffer.from(`${user}:${password}`, "utf8").toString("base64")}`;
+  const BASIC = basic(USER, PASSWORD);
+  const ALL = "tag:stardog:api:context:all";
+
+  function stubLogin(endpoint = QUERY_ADDRESS, user = USER, password = PASSWORD) {
+    vi.stubEnv("KG_STARDOG_ENDPOINT", endpoint);
+    vi.stubEnv("KG_STARDOG_USER", user);
+    vi.stubEnv("KG_STARDOG_PASSWORD", password);
+  }
+
+  async function failure(run: () => Promise<unknown>): Promise<string> {
+    const result = await run().then(() => undefined, (err: Error) => err);
+    expect(result).toBeInstanceOf(Error);
+    return (result as Error).message;
+  }
+
+  function expectNoSecret(value: unknown) {
+    for (const secret of [PASSWORD, BASIC, BASIC.slice("Basic ".length)]) expect(JSON.stringify(value)).not.toContain(secret);
+  }
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("counts with one basic-auth query to the query address, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes().install();
+    const count = await modules.client.createStardogClient().countTriples();
+    expect(count).toBe(1234);
+    expect(fake.calls).toHaveLength(1);
+    const [call] = fake.calls;
+    expect(call.url.origin).toBe(QUERY_ADDRESS);
+    expect(call.path).toBe("/builddown-kg/query");
+    expect(call.headers.get("authorization")).toBe(BASIC);
+    expect(new URLSearchParams(call.body).get("default-graph-uri")).toBe(ALL);
+  });
+
+  it("counts a target in its database with every graph, not the kit alias", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const fake = routes({ "POST /other-db/query": { json: { results: { bindings: [{ count: { value: "5" } }] } } } }).install();
+    expect(await modules.client.createStardogClient().countTriples({ db: "other-db", graphName: "some-graph" })).toBe(5);
+    expect(fake.calls).toHaveLength(1);
+    expect(new URLSearchParams(fake.calls[0].body).get("default-graph-uri")).toBe(ALL);
+  });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("counts per graph with the basic header and no default-graph-uri, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes({ "POST /builddown-kg/query": { json: { results: { bindings: [] } } } }).install();
+    expect(await modules.client.createStardogClient().countTriplesPerGraph()).toEqual({ db: "builddown-kg", graphs: [] });
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].url.origin).toBe(QUERY_ADDRESS);
+    expect(fake.calls[0].headers.get("authorization")).toBe(BASIC);
+    expect(new URLSearchParams(fake.calls[0].body).has("default-graph-uri")).toBe(false);
+  });
+
+  it("trims the values, encodes the password as UTF-8 and reads it again at each call", async () => {
+    const { modules } = await fixture();
+    stubLogin(` ${QUERY_ADDRESS}/ `, ` ${USER} `, " pässwörd-€ ");
+    const fake = routes().install();
+    const client = modules.client.createStardogClient();
+    await client.countTriples();
+    expect(fake.calls[0].url.href).toBe(`${QUERY_ADDRESS}/builddown-kg/query`);
+    expect(fake.calls[0].headers.get("authorization")).toBe(basic(USER, "pässwörd-€"));
+    vi.stubEnv("KG_STARDOG_PASSWORD", "rotated");
+    await client.countTriples();
+    expect(fake.calls[1].headers.get("authorization")).toBe(basic(USER, "rotated"));
+  });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("ready sends one ASK query, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes({ "POST /builddown-kg/query": { json: { head: {}, boolean: true } } }).install();
+    expect(await modules.client.createStardogClient().ready()).toBeUndefined();
+    expect(fake.calls).toHaveLength(1);
+    const [call] = fake.calls;
+    expect(call.url.origin).toBe(QUERY_ADDRESS);
+    expect(call.headers.get("authorization")).toBe(BASIC);
+    const form = new URLSearchParams(call.body);
+    expect(Object.fromEntries(form)).toEqual({ query: "ASK {}" });
+  });
+
+  it("ready throws on a 401 without the password or the header", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const log = vi.spyOn(console, "log");
+    const error = vi.spyOn(console, "error");
+    const warn = vi.spyOn(console, "warn");
+    routes({ "POST /builddown-kg/query": { status: 401, text: `${BASIC} ${PASSWORD}` } }).install();
+    const message = await failure(() => modules.client.createStardogClient().ready());
+    expect(message).toBe("Stardog Run ready query answered HTTP 401");
+    expectNoSecret([message, log.mock.calls, error.mock.calls, warn.mock.calls]);
+  });
+
+  it("ready fails at the 30-second deadline when the endpoint does not answer", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const controller = new AbortController();
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+    // The deadline expires once the request is out, as it does for a sleeping endpoint.
+    const fake = routes({ "POST /builddown-kg/query": (call) => {
+      controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+      return (hangUntilAborted as (request: FetchCall) => Promise<never>)(call);
+    } }).install();
+    await expect(modules.client.createStardogClient().ready()).rejects.toThrow("ready query timed out after 30000 ms");
+    expect(deadline).toHaveBeenCalledExactlyOnceWith(30_000);
+    expect(fake.calls).toHaveLength(1);
+    expect(fake.calls[0].signal).toBe(controller.signal);
+  });
+
+  it("ready refuses a missing database before any request", async () => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ db: "" });
+    stubLogin();
+    const fake = routes().install();
+    const error = await modules.client.createStardogClient().ready().then(() => undefined, (err: unknown) => err);
+    expect(error).toBeInstanceOf(modules.client.StardogConfigError);
+    expect((error as Error).message).toBe("Stardog database is not set");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["is not a URL", "not a url"],
+    ["is not HTTPS", "http://query.stardog.example"],
+  ])("reports a query address that %s as a configuration error", async (_label, endpoint) => {
+    const { modules } = await fixture();
+    stubLogin(endpoint);
+    await expect(modules.client.createStardogClient().ready()).rejects.toBeInstanceOf(modules.client.StardogConfigError);
+  });
+
+  it("refuses a non-HTTPS query address before any request", async () => {
+    const { modules } = await fixture();
+    stubLogin("http://query.stardog.example");
+    const fake = routes().install();
+    const client = modules.client.createStardogClient();
+    for (const run of [() => client.ready(), () => client.countTriples(), () => client.countTriplesPerGraph()]) {
+      const message = await failure(run);
+      expect(message).toMatch(/HTTPS/);
+      expectNoSecret(message);
+    }
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  describe("stardogEndpointProblem", () => {
+    it.each([
+      ["not https", "http://query.stardog.example", ["query.stardog.example"]],
+      ["carrying a user and a password", "https://tenant-user:hunter2@query.stardog.example", ["tenant-user", "hunter2", "query.stardog.example"]],
+      ["not a URL", "not-a-url-sentinel", ["not-a-url-sentinel"]],
+    ])("returns a text for an endpoint that is %s, naming no part of it", async (_label, endpoint, parts) => {
+      const { modules } = await fixture();
+      stubLogin(endpoint);
+      const fake = routes().install();
+      const problem = modules.client.stardogEndpointProblem();
+      expect(typeof problem).toBe("string");
+      expect((problem as string).length).toBeGreaterThan(0);
+      for (const part of parts) expect(problem as string).not.toContain(part);
+      expect(fake.calls).toHaveLength(0);
+    });
+
+    it("returns undefined for a valid endpoint and makes no request", async () => {
+      const { modules } = await fixture();
+      stubLogin();
+      const fake = routes().install();
+      expect(modules.client.stardogEndpointProblem()).toBeUndefined();
+      expect(fake.calls).toHaveLength(0);
+    });
+
+    it("returns undefined when password mode is off, even with a bad endpoint", async () => {
+      const { modules } = await fixture();
+      stubLogin("http://query.stardog.example", "", "");
+      expect(modules.kg.getStardogValues().passwordMode).toBe(false);
+      expect(modules.client.stardogEndpointProblem()).toBeUndefined();
+    });
+  });
+
+  const SCHEMA_GRAPH = "tag:stardog:api:context:schema";
+  const CARDS_GRAPH = "tag:builddown:kg:cards";
+
+  /** The package shape of a real refresh: the ontology, one part, the cards and the card fields. */
+  function writePackage(dir: string, kit?: unknown): string[] {
+    mkdirSync(join(dir, "data"), { recursive: true });
+    writeFileSync(join(dir, "kit.yaml"), JSON.stringify(kit ?? {
+      data: [
+        { file: "ontology.ttl", graph: SCHEMA_GRAPH },
+        { file: "data/issues.nt", graph: "https://kg.example/issues" },
+        { file: "data/cards.nt", graph: "https://kg.example/cards" },
+        { file: "data/card-fields.nt", graph: "https://kg.example/card-fields" },
+      ],
+      // Password mode does not apply these; a request carrying one would fail the route table.
+      options: { "search.semantic.index.contexts.filter": CARDS_GRAPH },
+    }));
+    const contents: Record<string, string> = {
+      "ontology.ttl": "ontology",
+      "data/issues.nt": "issues",
+      "data/cards.nt": "cards",
+      "data/card-fields.nt": "card-fields",
+    };
+    for (const [file, body] of Object.entries(contents)) writeFileSync(join(dir, file), body);
+    return ["kit.yaml", ...Object.keys(contents)];
+  }
+
+  function directRoutes(overrides: Parameters<typeof fakeFetch>[0] = {}) {
+    return routes({
+      "POST /builddown-kg/update": { status: 204 },
+      "PUT /builddown-kg": { status: 201 },
+      ...overrides,
+    });
+  }
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])(
+    "loads the package with one clear and one PUT per graph in list order, %s", async (_label, token) => {
+      const { modules } = await fixture();
+      modules.kg.setStardogValues({ token });
+      stubLogin();
+      const dir = testDir("stardog-password");
+      const files = writePackage(dir);
+      expect(modules.kg.getStardogValues().passwordMode).toBe(true);
+      const fake = directRoutes().install();
+      const client = modules.client.createStardogClient({ fetchImpl: fake.fetch });
+      const handle = await client.startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+      expect(handle).toEqual({ kitId: "direct", publishId: "direct" });
+      // The cards graph is a contract value with the control plane (CON-376).
+      expect(modules.client.STARDOG_CARDS_GRAPH).toBe(CARDS_GRAPH);
+      expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+        "POST /builddown-kg/update",
+        "PUT /builddown-kg", "PUT /builddown-kg", "PUT /builddown-kg", "PUT /builddown-kg",
+      ]);
+      // Every request goes to the query address: no console and no platform call.
+      for (const call of fake.calls) expect(call.url.origin).toBe(QUERY_ADDRESS);
+      const [clear, ...puts] = fake.calls;
+      expect(new URLSearchParams(clear.body).get("update")).toBe("CLEAR SILENT ALL");
+      expect(clear.headers.get("authorization")).toBe(BASIC);
+      expect(clear.headers.get("content-type")).toBe("application/x-www-form-urlencoded");
+      expect(puts.map(c => c.url.searchParams.get("graph"))).toEqual([
+        SCHEMA_GRAPH, "https://kg.example/issues", CARDS_GRAPH, "https://kg.example/card-fields",
+      ]);
+      expect(puts.map(c => c.headers.get("content-type"))).toEqual([
+        "text/turtle", "application/n-triples", "application/n-triples", "application/n-triples",
+      ]);
+      expect(puts.map(c => c.headers.get("authorization"))).toEqual([BASIC, BASIC, BASIC, BASIC]);
+      expect(puts.map(c => c.body)).toEqual(["ontology", "issues", "cards", "card-fields"]);
+      // The kit's options are not applied: no request carries them.
+      expect(fake.calls.map(c => `${c.body} ${JSON.stringify(Object.fromEntries(c.headers))}`).join("\n")).not.toContain("search.semantic");
+    });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])(
+    "loads every file of one graph in a single PUT, so no file replaces another, %s", async (_label, token) => {
+      const { modules } = await fixture();
+      modules.kg.setStardogValues({ token });
+      stubLogin();
+      const dir = testDir("stardog-password");
+      mkdirSync(join(dir, "data"), { recursive: true });
+      // Two tracker parts rolled into one graph, a shape the token import merges too.
+      writeFileSync(join(dir, "kit.yaml"), JSON.stringify({ data: [
+        { file: "data/issues.nt", graph: "https://kg.example/issues" },
+        { file: "data/again.nt", graph: "https://kg.example/issues" },
+        { file: "data/projects.nt", graph: "https://kg.example/projects" },
+      ] }));
+      // The first file has no final newline, so the joined body must add one between the files.
+      writeFileSync(join(dir, "data/issues.nt"), "<urn:a> <urn:b> <urn:c> .");
+      writeFileSync(join(dir, "data/again.nt"), "<urn:d> <urn:e> <urn:f> .");
+      writeFileSync(join(dir, "data/projects.nt"), "<urn:g> <urn:h> <urn:i> .\n");
+      const fake = directRoutes().install();
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(
+        dir, ["kit.yaml", "data/issues.nt", "data/again.nt", "data/projects.nt"], { db: "builddown-kg", graphName: "builddown-kg" },
+      );
+      expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+        "POST /builddown-kg/update", "PUT /builddown-kg", "PUT /builddown-kg",
+      ]);
+      const [, ...puts] = fake.calls;
+      expect(puts.map(c => c.url.searchParams.get("graph"))).toEqual(["https://kg.example/issues", "https://kg.example/projects"]);
+      expect(puts.map(c => c.headers.get("content-type"))).toEqual(["application/n-triples", "application/n-triples"]);
+      expect(puts.map(c => c.body)).toEqual([
+        "<urn:a> <urn:b> <urn:c> .\n<urn:d> <urn:e> <urn:f> .",
+        "<urn:g> <urn:h> <urn:i> .\n",
+      ]);
+    });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("answers done for the events without a request, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes().install();
+    expect(await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("direct", "direct", { maxMs: 1000 })).toBe("done");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([["with no token", ""], ["with a stored token", TOKEN]])("answers done for a direct load after the password variables are removed, %s", async (_label, token) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin(QUERY_ADDRESS, "", "");
+    expect(modules.kg.getStardogValues().passwordMode).toBe(false);
+    const fake = routes().install();
+    expect(await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("direct", "direct", { maxMs: 1000 })).toBe("done");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it.each([
+    ["with no token", "", "Stardog Run token is not set", false],
+    ["with a stored token", TOKEN, "Stardog import needs token mode", true],
+  ])("does not answer done for a platform kit id, %s", async (_label, token, expected, isConfigError) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ token });
+    stubLogin();
+    const fake = routes().install();
+    const error = await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("kit-1", "pub-1", { maxMs: 1000 })
+      .then(() => undefined, (err: unknown) => err);
+    expect(error).toMatchObject({ message: expected });
+    expect(error instanceof modules.client.StardogConfigError).toBe(isConfigError);
+    expect(modules.client.isStardogConfigFailure(error)).toBe(true);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("does not take another error or a non-error value for a configuration failure", async () => {
+    const { modules } = await fixture();
+    expect(modules.client.isStardogConfigFailure(new Error("Stardog Run events request failed"))).toBe(false);
+    expect(modules.client.isStardogConfigFailure("Stardog Run token is not set")).toBe(false);
+  });
+
+  it.each([["a set", "builddown-kg"], ["an empty", ""]])("ready queries the target's database with %s stored database", async (_label, stored) => {
+    const { modules } = await fixture();
+    modules.kg.setStardogValues({ db: stored });
+    stubLogin();
+    const fake = routes({ "POST /other-db/query": { json: { head: {}, boolean: true } } }).install();
+    await modules.client.createStardogClient().ready({ db: "other-db", graphName: "some-graph" });
+    expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual(["POST /other-db/query"]);
+  });
+
+  it.each([
+    ["a tag: graph for a .nt file", { file: "data/issues.nt", graph: SCHEMA_GRAPH }, "Stardog Run import kit.yaml has an invalid data graph"],
+    ["a tag: graph for the cards file", { file: "data/cards.nt", graph: CARDS_GRAPH }, "Stardog Run import kit.yaml has an invalid data graph"],
+    ["a non-schema graph for ontology.ttl", { file: "ontology.ttl", graph: "https://kg.example/ontology" }, "Stardog Run import kit.yaml has an invalid ontology graph"],
+    ["a plain string entry", "data/issues.nt", "Stardog Run import kit.yaml has an invalid data entry"],
+    ["an entry with no file", { graph: "https://kg.example/issues" }, "Stardog Run import kit.yaml has an invalid data entry"],
+    ["an entry with no graph", { file: "data/issues.nt" }, "Stardog Run import kit.yaml has an invalid data entry"],
+    ["an unknown file type", { file: "data/readme.txt", graph: "https://kg.example/readme" }, "Stardog Run import kit.yaml has an invalid data file"],
+    ["a file name with ..", { file: "data/..nt", graph: "https://kg.example/issues" }, "Stardog Run import kit.yaml has an invalid data file"],
+  ])("refuses %s before any request", async (_label, entry, expected) => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    writePackage(dir, { data: [entry] });
+    const fake = directRoutes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow(expected);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("refuses a kit.yaml with no data list before any request", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    writeFileSync(join(dir, "kit.yaml"), "other: []\n");
+    const fake = directRoutes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow("Stardog Run import kit.yaml has no data list");
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("refuses a missing file before the clear, so the database is not emptied", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    writePackage(dir);
+    rmSync(join(dir, "data/cards.nt"));
+    const fake = directRoutes().install();
+    await expect(modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, ["kit.yaml"], { db: "builddown-kg", graphName: "builddown-kg" }))
+      .rejects.toThrow(/ENOENT/);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it("names the refused file and the database state without the response body or a credential", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const fake = directRoutes({
+      // The first file loads; the second is refused, and no later file is sent.
+      "PUT /builddown-kg": [{ status: 201 }, { status: 403, text: `forbidden ${BASIC} ${PASSWORD} ${TOKEN} ${BEARER}` }],
+    }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toContain("Stardog load answered HTTP 403");
+    expect(message).toContain("data/issues.nt");
+    expect(message.endsWith("; the KG graphs were cleared and Stardog has no good graph until a new import passes")).toBe(true);
+    expect(message).not.toContain("forbidden");
+    for (const secret of [TOKEN, BEARER, PASSWORD, BASIC]) expect(message).not.toContain(secret);
+    expect(fake.calls.map(c => `${c.method} ${c.path}`)).toEqual([
+      "POST /builddown-kg/update", "PUT /builddown-kg", "PUT /builddown-kg",
+    ]);
+  });
+
+  it("names the file and the database state when a PUT times out, without the raw abort reason", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    let calls = 0;
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      if (ms === 720_000) return original(ms);
+      if (ms !== 300_000) throw new Error(`unexpected deadline ${ms}`);
+      // The clear keeps a real deadline; the first PUT's signal aborts at once.
+      if (++calls !== 2) return original(ms);
+      const controller = new AbortController();
+      queueMicrotask(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")));
+      return controller.signal;
+    });
+    const fake = directRoutes({ "PUT /builddown-kg": hangUntilAborted }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toBe("Stardog load timed out after 300000 ms for ontology.ttl; the KG graphs were cleared and Stardog has no good graph until a new import passes");
+    expect(deadline).toHaveBeenCalledTimes(3);
+    expectNoSecret(message);
+  });
+
+  it("names the file and the database state on a transport fault, without the raw error", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const fake = directRoutes({ "PUT /builddown-kg": () => { throw new Error(`socket hang up ${PASSWORD} ${BASIC}`); } }).install();
+    let message = "";
+    try {
+      await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    } catch (err) { message = (err as Error).message; }
+    expect(message).toBe("Stardog load request failed: transport error for ontology.ttl; the KG graphs were cleared and Stardog has no good graph until a new import passes");
+    expectNoSecret(message);
+  });
+
+  it("starts one total deadline, then gives the clear and each PUT their own 5 minute deadline just before its request", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const order: (number | string)[] = [];
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      order.push(ms);
+      return original(ms);
+    });
+    const fake = directRoutes({
+      "POST /builddown-kg/update": () => { order.push("clear"); return { status: 204 }; },
+      "PUT /builddown-kg": () => { order.push("put"); return { status: 201 }; },
+    }).install();
+    await modules.client.createStardogClient({ fetchImpl: fake.fetch }).startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    expect(deadline).toHaveBeenCalledTimes(6);
+    expect(order).toEqual([720_000, 300_000, "clear", 300_000, "put", 300_000, "put", 300_000, "put", 300_000, "put"]);
+    // Every request has its own signal, created just before that request.
+    expect(fake.calls.every(c => c.signal !== undefined)).toBe(true);
+    expect(new Set(fake.calls.map(c => c.signal)).size).toBe(5);
+  });
+
+  /** The total deadline is the returned controller's signal; each request keeps a real one. */
+  function stubTotalDeadline(): AbortController {
+    const total = new AbortController();
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      if (ms === 720_000) return total.signal;
+      if (ms !== 300_000) throw new Error(`unexpected deadline ${ms}`);
+      return original(ms);
+    });
+    return total;
+  }
+
+  const expire = (total: AbortController) => total.abort(new DOMException(`${PASSWORD} ${BASIC}`, "TimeoutError"));
+  const TOTAL_TIMED_OUT = "Stardog load timed out after 720000 ms in total";
+  const NO_GOOD_GRAPH = "; the KG graphs were cleared and Stardog has no good graph until a new import passes";
+  const hang = hangUntilAborted as (request: FetchCall) => Promise<never>;
+
+  async function loadFailure(overrides: Parameters<typeof fakeFetch>[0]) {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const fake = directRoutes(overrides).install();
+    const message = await failure(() => modules.client.createStardogClient().startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" }));
+    expectNoSecret(message);
+    return { message, requests: fake.calls.map(c => `${c.method} ${c.path}`) };
+  }
+
+  it("aborts the signal of the clear and of each PUT when the total deadline aborts", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const total = stubTotalDeadline();
+    const fake = directRoutes().install();
+    await modules.client.createStardogClient().startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" });
+    expect(fake.calls.map(c => c.signal?.aborted)).toEqual([false, false, false, false, false]);
+    expire(total);
+    expect(fake.calls.map(c => c.signal?.aborted)).toEqual([true, true, true, true, true]);
+  });
+
+  it("sends no request and warns nothing when the total deadline ends before the clear", async () => {
+    expire(stubTotalDeadline());
+    expect(await loadFailure({})).toEqual({ message: TOTAL_TIMED_OUT, requests: [] });
+  });
+
+  it("says the graphs may be cleared when the total deadline ends during the clear", async () => {
+    const total = stubTotalDeadline();
+    const result = await loadFailure({ "POST /builddown-kg/update": (call) => { expire(total); return hang(call); } });
+    expect(result).toEqual({ message: `${TOTAL_TIMED_OUT}; the KG graphs may be cleared`, requests: ["POST /builddown-kg/update"] });
+  });
+
+  it("sends no PUT when the total deadline ends after the accepted clear", async () => {
+    const total = stubTotalDeadline();
+    const result = await loadFailure({ "POST /builddown-kg/update": () => { expire(total); return { status: 204 }; } });
+    expect(result).toEqual({ message: `${TOTAL_TIMED_OUT}${NO_GOOD_GRAPH}`, requests: ["POST /builddown-kg/update"] });
+  });
+
+  it("sends no later PUT when the total deadline ends during a PUT", async () => {
+    const total = stubTotalDeadline();
+    const result = await loadFailure({ "PUT /builddown-kg": (call) => { expire(total); return hang(call); } });
+    expect(result).toEqual({ message: `${TOTAL_TIMED_OUT}${NO_GOOD_GRAPH}`, requests: ["POST /builddown-kg/update", "PUT /builddown-kg"] });
+  });
+
+  it("uses the total's text when a request's own deadline has ended too", async () => {
+    const total = new AbortController();
+    const own = new AbortController();
+    const original = AbortSignal.timeout.bind(AbortSignal);
+    let requests = 0;
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms: number) => {
+      if (ms === 720_000) return total.signal;
+      // The second request deadline is the first PUT's.
+      return ++requests === 2 ? own.signal : original(ms);
+    });
+    const result = await loadFailure({ "PUT /builddown-kg": (call) => { own.abort(); expire(total); return hang(call); } });
+    expect(result.message).toBe(`${TOTAL_TIMED_OUT}${NO_GOOD_GRAPH}`);
+  });
+
+  it("succeeds when the total deadline ends after the last PUT was accepted", async () => {
+    const { modules } = await fixture();
+    stubLogin();
+    const dir = testDir("stardog-password");
+    const files = writePackage(dir);
+    const total = stubTotalDeadline();
+    let puts = 0;
+    directRoutes({ "PUT /builddown-kg": () => { if (++puts === 4) expire(total); return { status: 201 }; } }).install();
+    await expect(modules.client.createStardogClient().startImport(dir, files, { db: "builddown-kg", graphName: "builddown-kg" }))
+      .resolves.toEqual({ kitId: "direct", publishId: "direct" });
+  });
+
+  // The redaction path is token mode only, so the blank user keeps password mode off with a password set.
+  it.each([
+    ["an echoed Basic header", `bad ${BASIC} end`],
+    ["an echoed password", `bad ${PASSWORD} end`],
+  ])("redacts %s in an import failure", async (_label, detail) => {
+    const { modules } = await fixture();
+    stubLogin(QUERY_ADDRESS, "", PASSWORD);
+    const fake = routes({ "GET /voicebox/kits/k/publish/p/events": { text: `data: ${JSON.stringify({ type: "failed", error: detail })}\n\n` } });
+    const result = await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("k", "p", { maxMs: 1000 });
+    expect(result).toEqual({ failed: "bad [redacted] end" });
+    expectNoSecret(result);
+  });
+
+  // A password that shares text with a redaction pattern must not stop either match.
+  it.each([
+    ["Basic", "bad Basic dXNlcjpwYXNz end"],
+    ["a", "Basic dXNlcjpwYXNz"],
+    ["left Basic right", "bad left Basic right end"],
+    ["left-authorization-right", "bad left-authorization-right"],
+    ["unused", "bad Basic Basic dXNlcjpwYXNz end"],
+  ])("leaks nothing when the password is %s", async (password, detail) => {
+    const { modules } = await fixture();
+    stubLogin(QUERY_ADDRESS, "", password);
+    const fake = routes({ "GET /voicebox/kits/k/publish/p/events": { text: `data: ${JSON.stringify({ type: "failed", error: detail })}\n\n` } });
+    const result = await modules.client.createStardogClient({ fetchImpl: fake.fetch }).readEvents("k", "p", { maxMs: 1000 });
+    const failed = (result as { failed: string }).failed;
+    for (const secret of ["dXNlcjpwYXNz", "left", "right"]) expect(failed).not.toContain(secret);
+    expect(failed).toContain("[redacted]");
   });
 });

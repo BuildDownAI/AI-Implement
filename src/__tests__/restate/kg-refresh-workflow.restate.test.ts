@@ -9,6 +9,7 @@ import type { RestateEnvironment } from "./harness.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RefreshOutcome } from "../../kg-refresh.js";
 import { COMPLETION_MARKER } from "../../kg-sidecar.js";
+import { StardogConfigError } from "../../stardog-client.js";
 import { orchestratorTools } from "../../restate/tools.js";
 import {
   createKgRefreshWorkflow,
@@ -162,6 +163,7 @@ describe("KgRefresh durable workflow", () => {
       expect(await done).toMatchObject({ ok: true, detail: "Stardog import verified" });
       expect(await readBaseline(env)).toEqual({ parts: { issues: 42 }, triggerId, at: expect.any(Number) });
       expect(stardog.startImport.mock.calls.slice(importsBefore)).toEqual([[dir, ["kit.yaml", "ontology.ttl", "data/issues.nt"], frozenTarget]]);
+      expect(stardog.ready.mock.calls.at(-1)).toEqual([frozenTarget]);
       expect(stardog.countTriples.mock.calls.at(-1)).toEqual([frozenTarget]);
       expect(existsSync(join(state.dataRoot, "stardog"))).toBe(false);
       const entries = await journalEntries(env.adminAPIBaseUrl(), await runInvocationId(env, triggerId));
@@ -180,6 +182,21 @@ describe("KgRefresh durable workflow", () => {
       expect(baseExternalEffects()).toEqual(beforeEffects);
       expect(state.fetchTarballCallCount).toBe(beforeFetch);
     }
+  });
+
+  it.each(baseVariants.map(([label]) => label))("base passes a direct load's journaled ids to the wait step (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    stardog.startImport.mockResolvedValueOnce({ kitId: "direct", publishId: "direct" });
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
+      hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
+    } });
+    expect(outcome).toMatchObject({ ok: true, detail: "Stardog import verified" });
+    expect(stardog.ready.mock.calls.at(-1)).toEqual([frozenTarget]);
+    expect(stardog.readEvents.mock.calls.at(-1)).toEqual(["direct", "direct", { maxMs: 240_000 }]);
+    const entries = await journalEntries(env.adminAPIBaseUrl(), await runInvocationId(env, triggerId));
+    expect(journaledRunResult(entries, "stardog-import")).toEqual({ kitId: "direct", publishId: "direct", expectedTriples: 42, target: frozenTarget });
   });
 
   it.each(baseVariants.map(([label]) => label))("base rejects malformed kit data before importing (%s)", async label => {
@@ -258,7 +275,7 @@ describe("KgRefresh durable workflow", () => {
     for (let i = 1; i < ordered.length; i++) expect(names.indexOf(ordered[i - 1])).toBeLessThan(names.indexOf(ordered[i]));
   });
 
-  it.each(["exhausted", "token", "client"] as const)("base readiness fails before upload: %s", async failure => {
+  it.each(["exhausted", "token", "config", "client"] as const)("base readiness fails before upload: %s", async failure => {
     const env = baseEnvFor("alwaysReplay");
     const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
     await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
@@ -266,8 +283,10 @@ describe("KgRefresh durable workflow", () => {
     packageFixture(triggerId);
     state.stardogReadyBudgetMs = failure === "exhausted" ? 0 : undefined;
     state.stardogMissing = failure === "client";
-    const message = failure === "token" ? "Stardog Run token is not set" : "starting";
-    stardog.ready.mockRejectedValue(new Error(message));
+    const error = failure === "config" ? new StardogConfigError("Stardog database is not set")
+      : new Error(failure === "token" ? "Stardog Run token is not set" : "starting");
+    const message = error.message;
+    stardog.ready.mockRejectedValue(error);
     const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
       hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
     } });
@@ -312,6 +331,44 @@ describe("KgRefresh durable workflow", () => {
     expect(outcome.ok).toBe(true);
     expect(stardog.readEvents).toHaveBeenCalledTimes(3);
     expect(stardog.readEvents).toHaveBeenLastCalledWith("kit-test", "publish-test", { maxMs: 240_000 });
+    expect(stardog.startImport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["wait", "readEvents", "config"],
+    ["wait", "readEvents", "token"],
+    ["verify", "countTriples", "config"],
+    ["verify", "countTriples", "token"],
+  ] as const)("base %s ends at once when %s fails on configuration: %s", async (_step, method, failure) => {
+    const env = baseEnvFor("alwaysReplay");
+    const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
+    await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    const error = failure === "config" ? new StardogConfigError("Stardog import needs token mode")
+      : new Error("Stardog Run token is not set");
+    stardog[method].mockRejectedValue(error);
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
+      hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
+    } });
+    expect(outcome).toMatchObject({ ok: false, conclusion: "stardog-import-failed" });
+    expect(outcome.detail).toContain(error.message);
+    expect(outcome.detail).toContain("no good graph");
+    expect(stardog[method]).toHaveBeenCalledTimes(1);
+    expect(stardog.startImport).toHaveBeenCalledTimes(1);
+    expect(await readBaseline(env)).toEqual(prior);
+  });
+
+  it.each(["readEvents", "countTriples"] as const)("base %s retries another error and then passes", async method => {
+    const env = baseEnvFor("alwaysReplay");
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    stardog[method].mockRejectedValueOnce(new Error("transport error"));
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true, resume: {
+      hold: { triggerId, dispatchId: triggerId, decideBy: 0, steps: [], stardogTarget: frozenTarget, report: { ok: false, partCounts: { issues: 42 } } }, action: "accept",
+    } });
+    expect(outcome.ok).toBe(true);
+    expect(stardog[method]).toHaveBeenCalledTimes(2);
     expect(stardog.startImport).toHaveBeenCalledTimes(1);
   });
 

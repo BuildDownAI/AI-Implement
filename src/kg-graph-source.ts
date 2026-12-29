@@ -28,8 +28,16 @@ export interface StardogValues {
   namespace: string;
   graphName: string;
   tokenSet: boolean;
+  /** `KG_STARDOG_ENDPOINT` from the environment, trimmed; empty when unset. */
+  endpoint: string;
+  /** `KG_STARDOG_USER` from the environment, trimmed; empty when unset. */
+  user: string;
+  /** True when the endpoint, user and password variables are all nonempty. */
+  passwordMode: boolean;
+  credentialSet: boolean;
 }
-export type StardogValuesUpdate = Partial<Omit<StardogValues, "tokenSet">> & {
+type DerivedField = "tokenSet" | "endpoint" | "user" | "passwordMode" | "credentialSet";
+export type StardogValuesUpdate = Partial<Omit<StardogValues, DerivedField>> & {
   /** Empty string clears the token; omission preserves it. */
   token?: string;
 };
@@ -57,8 +65,23 @@ export function getStardogRunToken(): string | undefined {
   return token();
 }
 
-/** Safe for setup checks and admin responses: never includes the token. */
+/** Read from the environment at each call and never stored. Contains a credential. */
+function passwordLogin() {
+  const endpoint = process.env.KG_STARDOG_ENDPOINT?.trim() ?? "";
+  const user = process.env.KG_STARDOG_USER?.trim() ?? "";
+  const password = process.env.KG_STARDOG_PASSWORD?.trim() ?? "";
+  return { endpoint, user, password, passwordMode: Boolean(endpoint && user && password) };
+}
+
+/** The Stardog password. Contains a credential: never log it or return it to a caller. */
+export function getStardogPassword(): string | undefined {
+  return passwordLogin().password || undefined;
+}
+
+/** Safe for setup checks and admin responses: never includes the token or the password. */
 export function getStardogValues(): StardogValues {
+  const { endpoint, user, passwordMode } = passwordLogin();
+  const tokenSet = token() !== undefined;
   return {
     db: read(keys.db),
     runEndpoint: read(keys.runEndpoint),
@@ -66,7 +89,11 @@ export function getStardogValues(): StardogValues {
     runPlatform: read(keys.runPlatform) || DEFAULT_STARDOG_RUN_PLATFORM,
     namespace: read(keys.namespace),
     graphName: read(keys.graphName),
-    tokenSet: token() !== undefined,
+    tokenSet,
+    endpoint,
+    user,
+    passwordMode,
+    credentialSet: passwordMode || tokenSet,
   };
 }
 
@@ -114,6 +141,8 @@ export function setStardogValues(values: StardogValuesUpdate): void {
 }
 
 export function stardogDataset(): string | undefined {
+  // The password user reaches one database, so every named graph in it is the dataset.
+  if (passwordLogin().passwordMode) return "tag:stardog:api:context:all";
   const name = read(KG_GRAPH_NAME_SETTING_KEY);
   return name ? `tag:stardog:kit:alias:${name.replaceAll("-", "_")}` : process.env.KG_STARDOG_DATASET;
 }

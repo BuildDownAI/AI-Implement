@@ -666,7 +666,7 @@ export function createKgRefreshFixture() {
 
   const stardogTokensUsed: string[] = [];
   const stardog = {
-    ready: vi.fn(async () => {}),
+    ready: vi.fn(async (_target?: import("../../stardog-client.js").StardogTarget) => {}),
     startImport: vi.fn(async (_dir: string, _files: string[], _target: import("../../stardog-client.js").StardogTarget) => ({ kitId: "kit-test", publishId: "publish-test" })),
     readEvents: vi.fn<import("../../stardog-client.js").StardogClient["readEvents"]>(async () => "done"),
     countTriples: vi.fn(async (_target?: import("../../stardog-client.js").StardogTarget) => 42),
