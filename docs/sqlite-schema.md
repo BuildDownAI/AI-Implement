@@ -33,6 +33,8 @@ The rest of this page describes `dispatch_log` and `review_fix_attempts`.
 before the Restate endpoint opens (`restateRegistration.attempt()` is called later) and before
 the first poll.
 
+After them, and still before `loadConfig()`, `loadAndRecordAddons()` (`src/addon-record.ts`) runs each enabled add-on's table inits, under the same rules, each add-on's in one transaction that checks what its inits did ([addons.md](addons.md#tables)).
+
 Every step is idempotent, so a second boot changes nothing:
 
 - Tables and indexes use `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`.

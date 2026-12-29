@@ -1,6 +1,6 @@
 # Add-ons
 
-An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled, apart from its Restate deployment, which boot removes once no call is open on it, keeping its services' state ([Restate services](#restate-services)). The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons and records each one that loads, in the add-on record (`src/addon-record.ts`). An add-on can declare tools in its manifest ([Tools](#tools)), which the orchestrator serves through both tool doors, and Restate services ([Restate services](#restate-services)), which it registers as a Restate deployment of the add-on's own. Later changes let it contribute tables and admin pages, each with a section here.
+An add-on is a feature that runs inside the orchestrator from a folder of its own under `src/addons/`. Deleting the folder removes the add-on's code and leaves the orchestrator building, starting and passing its tests. Its row in the add-on record, and what it owns, stay until it is uninstalled, apart from its Restate deployment, which boot removes once no call is open on it, keeping its services' state ([Restate services](#restate-services)). The first planned add-on is the release pipeline. The loader (`loadAddons`, `src/addon-loader.ts`) finds each add-on by its folder, reads its manifest, and checks that it was built for this orchestrator's major version, and an add-on that is broken or hangs fails alone. At startup, the orchestrator loads the add-ons, records each one that loads, in the add-on record (`src/addon-record.ts`), and creates the tables of each enabled one. An add-on can declare tools in its manifest ([Tools](#tools)), which the orchestrator serves through both tool doors, Restate services ([Restate services](#restate-services)), which it registers as a Restate deployment of the add-on's own, and tables ([Tables](#tables)), each created by an init function of its own as a built-in module's are. A later change lets it contribute admin pages, with a section here.
 
 ## Where an add-on lives
 
@@ -25,12 +25,13 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | Field | Holds | Rule |
 | -- | -- | -- |
 | `id` | The add-on's identity | A lowercase UUID, written once and never changed |
-| `name` | The machine name: the add-on's folder name, and the prefix of the names the add-on adds, such as its tools' `<name>_<tool>` | `/^[a-z][a-z0-9]{0,31}$/`, and equal to the folder's name |
+| `name` | The machine name: the add-on's folder name, and the prefix of the names its tools and services are called by, such as its tools' `<name>_<tool>`. Its tables are named by its `id` instead ([Tables](#tables)) | `/^[a-z][a-z0-9]{0,31}$/`, and equal to the folder's name |
 | `title` | The name an operator sees | Not empty |
 | `description` | What enabling the add-on does, in one or two sentences for an operator | Not empty |
 | `orchestratorMajor` | The orchestrator major version the add-on was built for | A whole number, equal to the running orchestrator's major |
 | `tools` | The add-on's tools, by their full names | Optional. Each name is the add-on's name, an underscore, then lowercase letters, digits and underscores, at most 64 characters. Each value is what `addonTool()` returns, the tool's options and its handler, which the host builds as the add-on loads ([Tools](#tools)) |
 | `services` | The add-on's Restate services, virtual objects and workflows | Optional. Each is named `addon`, then the add-on's name with its first letter in upper case, then an upper case letter and only letters and digits, such as `addonReleaseGate` for the `release` add-on. The host builds them into an endpoint of their own as the add-on loads ([Restate services](#restate-services)) |
+| `tables` | The add-on's tables, by their full names, each with the init function that creates it | Optional. Each name is `addon_`, the add-on's `id` without its hyphens, `_`, then lowercase letters, digits and underscores, as `addonTableName(id, table)` builds it. Each value is a function, which the add-on record runs ([Tables](#tables)) |
 
 **The id.** The author writes it when the add-on is created, with `node -e "console.log(crypto.randomUUID())"`, which prints a lowercase UUID, so two ids compare as plain strings. It never changes, even when the add-on's name or title does. A name can be used again once an add-on is uninstalled, and the id keeps the two add-ons apart.
 
@@ -40,7 +41,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 
 ## What the loader gives
 
-`loadAddons(options?)` returns one result per folder under its root, sorted by folder name. A result is `loaded`, with the manifest, its tools as the host built them (`toolHandlers`, by their full names) and, when it declares services, the endpoint handler the host built from them (`endpointHandler`), or `failed`, with a failure code, its error text and, once the manifest was read, the add-on's `id`, so the add-on record can be matched to a folder that failed. The loader never throws because of an add-on's own fault.
+`loadAddons(options?)` returns one result per folder under its root, sorted by folder name. A result is `loaded`, with the manifest, its tools as the host built them (`toolHandlers`, by their full names) and, when it declares services, the endpoint handler the host built from them (`endpointHandler`) and the names they register under (`serviceNames`, read from the copies the endpoint was built from), or `failed`, with a failure code, its error text and, once the manifest was read, the add-on's `id`, so the add-on record can be matched to a folder that failed. The loader never throws because of an add-on's own fault.
 
 | What the loader finds | Result |
 | -- | -- |
@@ -50,7 +51,7 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | An entry that throws when it is imported, a missing module inside it included | `failed`, `import-failed`, with the thrown message |
 | An entry whose import does not finish within the time limit | `failed`, `import-failed`, "did not finish importing within <ms> ms" |
 | No default export, or one that fails the schema | `failed`, `invalid-manifest`, naming the field at fault |
-| A manifest that throws while the loader reads it, such as from a getter | `failed`, `import-failed`, with the thrown message, and the add-on's `id` when a tool threw after the manifest's own fields were read |
+| A manifest that throws while the loader reads it, such as from a getter | `failed`, `import-failed`, with the thrown message, and the add-on's `id` when a tool or a service threw after the manifest's own fields were read |
 | A manifest whose `name` differs from its folder's name | `failed`, `name-mismatch`, naming both |
 | A manifest whose `orchestratorMajor` differs from the running major | `failed`, `wrong-major`, naming both majors |
 | A manifest with a tool that is misnamed, or not declared with `addonTool()` | `failed`, `invalid-manifest`, naming every tool at fault |
@@ -58,9 +59,11 @@ An add-on's tests live in its own `__tests__/` folder, never under `src/__tests_
 | A manifest with tools, when the loader is not told which names the tool doors answer | `failed`, `tool-conflict`, labeled `add-on tools (orchestrator fault):` |
 | A manifest with a tool that cannot be built from its declaration | `failed`, `invalid-manifest`, naming the tool and the builder's error |
 | A manifest with tools, when the loader is not given the add-on tool builder | `failed`, `invalid-manifest`, labeled `add-on tools (orchestrator fault):` |
+| A manifest with a service that is not an object with a string `name` | `failed`, `invalid-manifest`, naming its position (`services.1`) |
 | A manifest with a service that is misnamed | `failed`, `invalid-manifest`, naming the service's name and the rule |
 | A manifest whose services cannot be built into one endpoint, such as a value that is not a Restate definition, or two services with one name | `failed`, `invalid-manifest`, `services: cannot be built into a Restate endpoint (<error>)` |
 | A manifest with services, when the loader is not given the endpoint builder | `failed`, `invalid-manifest`, labeled `add-on services (orchestrator fault):` |
+| A manifest with a table that is misnamed, or whose init is not a function | `failed`, `invalid-manifest`, naming every table at fault |
 | Two folders whose manifests are otherwise valid and give the same `id` | Both `failed`, `duplicate-id`, each naming the other folder |
 | A valid manifest | `loaded` |
 
@@ -68,7 +71,7 @@ The loader checks that the entry exists before it imports it, because a missing 
 
 Two folders with one id are almost always a folder copied to start a new add-on, with its id left unchanged. The loader cannot tell which of the two the id belongs to, so neither loads until one of them has an id of its own.
 
-`AddonLoadFailure` also holds `name-in-use` and `renamed`, which the loader never gives. The add-on record sets them at startup ([The add-on record](#the-add-on-record)).
+`AddonLoadFailure` also holds `name-in-use`, `renamed` and `table-init-failed`, which the loader never gives. The add-on record sets them at startup ([The add-on record](#the-add-on-record), [Tables](#tables)).
 
 Each option of `loadAddons` defaults to the real value, except `isReservedToolName`, `buildAddonTool` and `buildEndpointHandler`, which its caller passes from the tools module and the endpoint module, since the loader cannot import Restate code ([Tools](#tools), [Restate services](#restate-services)). Startup assembles the three in one place. A test passes its own:
 
@@ -94,14 +97,14 @@ An add-on whose top-level code never gives the thread back is bounded by nothing
 
 ## The add-on record
 
-The orchestrator keeps a record of each add-on that has loaded, by its `id`, and of what each add-on owns (`src/addon-record.ts`). At startup, `main()` creates the record's tables with `initAddonRecordTables()` beside its other tables. Then, before it reads its configuration, `loadAndRecordAddons()` loads the add-ons and records them. Startup goes on whatever the add-ons do, since the loader never throws for an add-on's own fault. Each add-on that fails, a refusal by the record included, logs one line, `[addons] <name> failed to load (<code>): <error>`. `getAddonLoadResults()` gives this process's results, and `contributingAddons()` the add-ons that contribute to it: each that loaded and is recorded as `disabled` or `enabled` ([Tools](#tools)).
+The orchestrator keeps a record of each add-on that has loaded, by its `id`, and of what each add-on owns (`src/addon-record.ts`). At startup, `main()` creates the record's tables with `initAddonRecordTables()` beside its other tables. Then, before it reads its configuration, `loadAndRecordAddons()` loads the add-ons, records them and creates each enabled add-on's tables ([Tables](#tables)). Startup goes on whatever the add-ons do, since neither the loader nor the record throws for an add-on's own fault. Each add-on that fails, a refusal by the record included, logs one line, `[addons] <name> failed to load (<code>): <error>`. `getAddonLoadResults()` gives this process's results, and `contributingAddons()` the add-ons that contribute to it: each that loaded and is recorded as `disabled` or `enabled` ([Tools](#tools)).
 
 Two tables hold the record:
 
 | Table | One row per | Holds |
 | -- | -- | -- |
 | `addons` | Add-on that has loaded, by its `id` | The name it last loaded with, its state (`disabled`, `enabled` or `uninstalled`), when it was first and last seen, and when and by whom its state last changed |
-| `addons_owned` | Thing an add-on owns | The owner's `id`, the kind (`table` or `restate-service`) and the name. Nothing writes it yet. A later change records an add-on's tables and Restate services here, so an uninstall can still name them once the add-on's folder and its deployment are gone ([Restate services](#restate-services)) |
+| `addons_owned` | Thing an add-on owns | The owner's `id`, the kind (`table` or `restate-service`), the name, and when it was first recorded. Written when the add-on's tables are created ([Tables](#tables)), so an uninstall can still name them, and its services, once the add-on's folder and its deployment are gone ([Restate services](#restate-services)) |
 
 Neither table has a CHECK constraint on its values, since widening a CHECK list later rebuilds the table ([sqlite-schema.md](sqlite-schema.md#openrouter-check-constraint-rebuilds-aii-1883)). The module writes only the values its types allow.
 
@@ -122,9 +125,9 @@ What startup does with each add-on, by the first row that matches:
 | An add-on fails to load | Nothing is written. An add-on is recorded only once it loads, and a manifest that cannot be read gives no id to record it by. The load results and the log carry its failure |
 | A recorded add-on's folder is gone | Its row stays as it was, and so does what it owns, until an uninstall. Its Restate deployment is the exception: boot removes it once no call is open on it, and its services' state stays ([Restate services](#restate-services)) |
 
-**A rename waits for an admin.** An add-on's name is the prefix of everything it adds, so a rename recorded silently would leave its tables and Restate services under the old name, and free that name for another add-on to take them over. A recorded add-on that loads under a new name does not load until its rename is confirmed, an admin action a later change adds. An uninstalled add-on owns nothing, so it may come back under any name.
+**A rename waits for an admin.** An add-on's name is the prefix of its tools' and Restate services' names, so a rename recorded silently would leave its services under the old name, and free that name for another add-on to take them over. Its tables are named by its id, so a rename leaves them as they are. A recorded add-on that loads under a new name does not load until its rename is confirmed, an admin action a later change adds. An uninstalled add-on owns nothing, so it may come back under any name.
 
-**A name in use.** An add-on whose name another add-on still holds would add tools, Restate services and tables under the other add-on's names, so it loads only once the other is uninstalled.
+**A name in use.** An add-on whose name another add-on still holds would add tools and Restate services under the other add-on's names, so it loads only once the other is uninstalled.
 
 ## Tools
 
@@ -132,7 +135,7 @@ Tools are the first of an add-on's contribution points, the kinds of thing an ad
 
 **Declaring a tool.** An add-on declares each tool in `src/addons/<name>/restate/tools.ts` as `export const <identifier> = addonTool(options, handler)`, with the options `tool()` takes and the handler's body. `addonTool()` builds nothing: it returns the two, and only the host builds the handler, with the add-on's id from its manifest, so an add-on tool is made no other way and always checks that its add-on is enabled. A `tool()` handler, or any value not shaped as `addonTool()` returns it, fails the add-on. Its manifest lists each tool as `tools: { <name>_<tool>: <identifier>, … }`, one per line, each ending in a comma, which is how the boundary test reads them (**Its docs row**, below).
 
-**Its name.** A tool's name is its add-on's name, an underscore, then lowercase letters, digits and underscores, at most 64 characters, so it fits `TOOL_NAME_SHAPE` (`src/mcp.ts`). An add-on's name has no underscore, so two add-ons' tools never share a name. Once the manifest's own schema passes, the loader checks the tools with a schema built from that manifest's name (`toolsSchema`, `src/addon-loader.ts`), so a tool's failure carries the add-on's id. The schema also holds each value to `{ options, handler }`, with no other key.
+**Its name.** A tool's name is its add-on's name, an underscore, then lowercase letters, digits and underscores, at most 64 characters, so it fits `TOOL_NAME_SHAPE` (`src/mcp.ts`). An add-on's name has no underscore, so two add-ons' tools never share a name. Once the manifest's own schema passes, the loader checks the tools, the services and the tables with one schema built from that manifest's name (`contributionsSchema`, `src/addon-loader.ts`), so a failure carries the add-on's id, and the faults of every part are reported together. The schema also holds each value to `{ options, handler }`, with no other key.
 
 **Names the tool doors already answer.** The loader refuses a tool whose name the tool doors already answer, as `tool-conflict`, by asking its `isReservedToolName` option. Startup passes it (`isReservedToolName`, `src/restate/tools.ts`), built from the doors' own rules: the built-in tools (`BUILTIN_TOOL_HANDLERS`), `get_session_identity`, which `/mcp` answers itself, and the `kg_` names (`isKgToolName`, `src/mcp.ts`). A `kg_` name is reserved whether or not a knowledge graph is served, since a graph can be installed after boot with no restart. Without the option, the loader cannot check the names, so an add-on that has tools fails, its error labeled `add-on tools (orchestrator fault):`.
 
@@ -165,7 +168,7 @@ In every row, a caller `tool()`'s checks refuse gets its `forbidden: …` result
 
 Restate services are an add-on's second contribution point. Each contributing add-on's services, virtual objects and workflows are a Restate deployment of their own, served on the orchestrator's one endpoint server under `/addons/<id>`, so a fault in one add-on's services, when they are built or registered, and the wait for its own open calls stay with that add-on. A caller reaches an add-on's service by its name, as it reaches a built-in one.
 
-**Declaring a service.** An add-on defines each one in its `restate/` folder with the SDK (`restate.service`, `restate.object` or `restate.workflow`) and lists it in its manifest's `services`. Each name is `addon`, then the add-on's name with its first letter in upper case, then an upper case letter and only letters and digits (`servicesSchema`, `src/addon-loader.ts`), so no two add-ons' services share a name, and `restate-boundary.test.ts` fails any definition outside `src/addons/` named `addon…` in any case, and any two definitions in `src/` outside the tests that share a name.
+**Declaring a service.** An add-on defines each one in its `restate/` folder with the SDK (`restate.service`, `restate.object` or `restate.workflow`) and lists it in its manifest's `services`. Each name is `addon`, then the add-on's name with its first letter in upper case, then an upper case letter and only letters and digits (`contributionsSchema`, `src/addon-loader.ts`), so no two add-ons' services share a name, and `restate-boundary.test.ts` fails any definition outside `src/addons/` named `addon…` in any case, and any two definitions in `src/` outside the tests that share a name.
 
 **Built as the add-on loads.** Once a manifest's services pass the naming rule, the loader builds them, alone, into one endpoint handler with its `buildEndpointHandler` option, and a loaded result carries it as `endpointHandler`. Startup passes `createRestateEndpointHandler` (`src/restate/endpoint.ts`) with the orchestrator's request identity keys, the ones the main endpoint uses, so the add-on's endpoint checks requests as the main endpoint does. A value that is not a Restate definition, or two services with one name, which the builder refuses because the SDK would keep the last and drop the other unseen, fails the add-on as `invalid-manifest`, so a broken add-on never stops boot.
 
@@ -184,6 +187,42 @@ Restate services are an add-on's second contribution point. Each contributing ad
 **The core's registration and add-on tools.** An add-on's tools stay in the one tool service, in the core's deployment. A restart whose only change is to add-on tools registers the core by force even with calls open, answering `registered-allowed-force` (`allowForceForAddonTools`, `src/restate/tools.ts`), since a cut-off tool call is killed or runs once more ([restate.md](restate.md#register-the-sdk-endpoint-without-force-and-force-only-after-draining-or-for-a-stated-reason)).
 
 **What the add-on record imports.** `src/addon-record.ts` may not import Restate code, so startup hands it the admin-API client's functions, and it names their answers from `src/restate-admin-answers.ts`, which has no Restate import.
+
+## Tables
+
+Tables are an add-on's third contribution point. An add-on declares each table in its manifest's `tables`, by its full name, with the init function that creates it, as a built-in module creates its own (`initAccessPageGrantsTable`, `src/access-page-grants.ts`). An init takes no argument, runs its statements through `getDb()` (`src/dedup.ts`) and follows the rules of [sqlite-schema.md](sqlite-schema.md#6-how-to-add-a-schema-change-safely), so an add-on changes its schema as a built-in module does: with statements a second run leaves unchanged, never with a migration tool.
+
+**Its name.** A table is named `addon_`, then the add-on's `id` without its hyphens, since an unquoted SQL name cannot hold one, then `_` and lowercase letters, digits and underscores. `addonTableName(id, table)` (`src/addon-loader.ts`) builds it, for the manifest's key and for the add-on's own statements. The id never changes with a rename and is never another add-on's, so a table is its add-on's by its name alone: a rename leaves its tables as they are, and a later add-on given an uninstalled one's name never meets them. The loader checks each name, and that each value is a function, in `contributionsSchema` ([Tools](#tools)). It cannot run an init, which writes to the orchestrator's database.
+
+**When the tables are created.** Once the add-ons are recorded at startup, `loadAndRecordAddons()` creates the tables of each add-on that loaded and is recorded `enabled`, one add-on after another, with `initAddonTables(addon, now)` (`src/addon-record.ts`). A disabled add-on creates nothing, so a new add-on creates nothing until an admin enables it, through a tool a later change adds, which creates its tables the same way. Every start runs an enabled add-on's inits again, which change nothing once its tables are in place.
+
+**One transaction per add-on.** `initAddonTables` reads every schema object in `sqlite_master` and its temporary twin, `temp.sqlite_master` (tables, indexes, triggers and views, apart from SQLite's own, such as an automatic index, which follow from a table's definition), runs the inits in the manifest's order, then reads them again and compares. An add-on owns its declared tables and the indexes on them, so it may change or drop those, while every other object must be as it was. An object that differs is judged on both sides, what it was and what it is now:
+
+| What the inits did | Result |
+| -- | -- |
+| An init threw | Fails, naming the table and the error |
+| An init returned a promise | Fails: an init must finish before it returns. What it runs after its first wait runs outside the transaction, unchecked, and stays. The promise's later rejection is handled, so it never ends the process |
+| An init ended the transaction itself (`COMMIT` or `ROLLBACK`), even one that began another after it | Fails, naming the table. What it ran after that outside any transaction stays, unchecked, while what it ran in a transaction it began is rolled back with it |
+| A declared table is missing | Fails, naming the table |
+| A table or a view the manifest does not declare | Fails, naming it |
+| An object the add-on does not own was changed or dropped | Fails, naming it |
+| An index was added to a table the add-on does not own, or moved onto one under the name of an index the add-on owned | Fails, naming it |
+| An index on its own table is not named as its tables are (`addon_<id>_`, then lowercase letters, digits and underscores) | Fails, naming it |
+| A trigger, on any table | Fails, naming it. SQLite records nothing of what a trigger's body reads, so one that reads another table would block that table's rebuild ("error in trigger … no such table" at its rename) |
+| A declared table references a table the add-on does not declare | Fails, naming both. SQLite enforces foreign keys in the orchestrator's database, so a reference into a built-in table changes how the core's own writes to it behave: one to the record's `name`, which is not unique, fails the record's own write at the next start, with the add-on's folder gone or not. A name is matched apart from ASCII case alone, as SQLite matches it, and the check reads the declared table in `main`, never a temporary table of its name |
+| A row of a declared table breaks a foreign key, a deferred one included | Fails, naming the table, before the commit, where SQLite would refuse it outside the add-on's own error handling |
+| SQLite refuses the commit for a foreign key, as a rebuild of a table another declared table references with a deferred key meets, even with every row back in place | Fails, as "SQLite refused the commit of its tables" |
+| A declared table's foreign keys cannot be checked, such as one referencing a column that is not unique | Fails, naming the table and SQLite's error |
+| A temporary table, view, index or trigger is left behind | Fails, naming it, since one lasts as long as the process's one database handle and can stand in for a built-in table of the same name. One an init drops again before it returns meets no other code, since nothing else runs until the init returns, so an init may use one as scratch space, such as to rebuild one of its tables |
+| Its own declared tables changed, an index named as its tables are was added on one, or one references another | Its tables are in place |
+
+The inits stop at the first that throws, returns a promise or ends the transaction, since a later one may rest on it, while the comparison's faults are reported together. The transaction then rolls back, so the schema and the add-on's owned rows are as they were, apart from what an init ran outside the transaction, after its first wait or after it ended the transaction, which nothing in the process can undo. An index takes the prefix because two add-ons' `CREATE INDEX IF NOT EXISTS` with one name would leave the second with no index and no fault, its statement changing nothing. An init may run a transaction of its own, which runs inside this one.
+
+An init runs inside the transaction, so a statement SQLite refuses there fails it: `VACUUM` ("cannot VACUUM from within a transaction") and a change of journal mode ("cannot change out of wal mode from within a transaction"), while `PRAGMA table_info` runs (better-sqlite3 13.0.3, the version the repository pins). An init that never returns holds the thread, as a built-in init would ([One add-on never holds up another](#one-add-on-never-holds-up-another)).
+
+**What it records.** Once the check passes, the same transaction writes an `addons_owned` row for each declared table (`table`) and for each name its services are registered under (`restate-service`, from the loaded result's `serviceNames`, [What the loader gives](#what-the-loader-gives)), keeping a row that already exists, so its `created_at` stays the first time. What an add-on owns is written in this one place.
+
+**When it fails.** Startup replaces the add-on's result with `failed`, `table-init-failed`, and logs one line, `[addons] <name> failed to load (table-init-failed): <reason>`. The reason names a table by its own part first, `table settings (addon_<id>_settings)`, since the line already names the add-on. The add-on stays `enabled`, contributes no tools or services this run, since only a loaded add-on contributes, and its inits run again at the next start. A database fault outside the add-on's inits, such as one writing its owned rows, stops startup, as it would stop boot's other writes, while one an init meets fails that add-on alone, as its init's error.
 
 ## The import rules
 

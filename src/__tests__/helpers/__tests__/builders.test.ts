@@ -1,5 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createPrivateKey } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseChatGptPlanRecord } from "../../../chatgpt-plan-token.js";
 import { getMappings, initMappingsTable, upsertMapping } from "../../../config.js";
 import { runDevHarnessCli } from "../../../dev-harness/cli.js";
@@ -13,7 +15,9 @@ import { decodeRunConfig, encodeRunConfig } from "../../../run-config.js";
 import { FakeProvider } from "../../providers/fake.js";
 import { fakeFetch } from "../fake-fetch.js";
 import { testDb } from "../test-db.js";
-import { AddonManifestSchema } from "../../../addon-loader.js";
+import { AddonManifestSchema, loadAddons } from "../../../addon-loader.js";
+import { loadedAddon } from "../fixtures/addons.js";
+import { testDir } from "../test-dir.js";
 import {
   makeAccessEntry,
   makeAddonManifest,
@@ -73,6 +77,23 @@ describe("makeAddonManifest", () => {
 
   it("gives each build its own id", () => {
     expect(makeAddonManifest().id).not.toBe(makeAddonManifest().id);
+  });
+});
+
+describe("loadedAddon", () => {
+  it("gives the result the loader gives, each service built and named from a copy, a name that is not enumerable included", async () => {
+    const gate = { handlers: {} };
+    Object.defineProperty(gate, "name", { value: "addonDemoGate", enumerable: false });
+    const manifest = makeAddonManifest({ services: [gate] });
+    // The endpoint is what the builder was given, so the comparison covers the copies too.
+    const buildEndpointHandler = (services: readonly unknown[]): unknown => ({ services });
+    const root = testDir("addons");
+    mkdirSync(join(root, "demo"));
+    writeFileSync(join(root, "demo", "addon.ts"), "export default {};\n");
+
+    const [loaded] = await loadAddons({ root, orchestratorVersion: "2.0.1", importFn: async () => ({ default: manifest }), buildEndpointHandler });
+    expect(loaded).toMatchObject({ state: "loaded", serviceNames: ["addonDemoGate"] });
+    expect(loadedAddon(manifest, { buildEndpointHandler })).toEqual(loaded);
   });
 });
 
