@@ -2701,8 +2701,9 @@ async function readToolArgs(req: http.IncomingMessage, res: http.ServerResponse)
  * a direct one. `list_orchestrator_tools` is answered here rather than by a handler.
  *
  * `signInLink` carries the one-time-link marker from the session. A link session is read-only on
- * the access list (AII-2536), and `add_access_entry` is the tool that writes it, so that name is
- * refused here — after the wrapper is unwrapped — with the same 403 `handlePostAccess` answers.
+ * the access list and the page grants (AII-2536), and `add_access_entry` and `set_user_page_grants`
+ * are the tools that write them, so those names are refused here — after the wrapper is unwrapped —
+ * with the same 403 `handlePostAccess` and `handlePostAccessGrants` answer.
  * This route cannot defer to the tool wrapper: a link session carries a full admin identity, so
  * the wrapper's role and human checks would both admit it.
  */
@@ -2742,6 +2743,10 @@ async function handleToolCall(
   // the unwrap, so a wrapped call is refused exactly like a direct one.
   if (signInLink && name === "add_access_entry") {
     json(res, 403, { error: "A sign-in-link session cannot edit the access list" });
+    return;
+  }
+  if (signInLink && name === "set_user_page_grants") {
+    json(res, 403, { error: "A sign-in-link session cannot edit grants" });
     return;
   }
   if (!deps.callTool) {
