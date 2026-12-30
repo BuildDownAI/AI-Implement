@@ -134,6 +134,7 @@ vi.mock("../config.js", async (importOriginal) => ({
 vi.mock("../admin.js", () => ({
   createModelAccountAction: vi.fn(),
   patchModelAccountAction: vi.fn(),
+  deleteModelAccountAction: vi.fn(),
   putProjectAgentConfigAction: vi.fn(),
   setProjectAgentModeAction: vi.fn(),
   setProjectExecutionModeAction: vi.fn(),
@@ -3918,6 +3919,7 @@ describe("model administration acceptance through shared actions", () => {
     const mocked = await import("../admin.js");
     vi.mocked(mocked.createModelAccountAction).mockImplementation(admin.createModelAccountAction);
     vi.mocked(mocked.patchModelAccountAction).mockReset().mockImplementation(admin.patchModelAccountAction);
+    vi.mocked(mocked.deleteModelAccountAction).mockReset().mockImplementation(admin.deleteModelAccountAction);
     vi.mocked(mocked.putProjectAgentConfigAction).mockImplementation(admin.putProjectAgentConfigAction);
     const store = await import("../agent-config-store.js");
     vi.mocked(getMappings).mockReturnValue({ AII: makeMapping() });
@@ -4053,6 +4055,177 @@ describe("model administration acceptance through shared actions", () => {
       "a project stage that uses the account as its own then fails until the account is active again or the stage gets another account",
       "does not check whether a stage uses the account",
       "does not remove a stored credential or a ChatGPT plan sign-in",
+    ]) expect(description).toContain(statement);
+  });
+
+  const DELETED = { profileId: "gone", deleted: true } as const;
+
+  function seedDeleteAccount(
+    store: typeof import("../agent-config-store.js"),
+    profileId: string,
+    over: { archived?: boolean; credentialRef?: string } = {},
+  ) {
+    store.saveAccountProfileRevision({
+      profileId, identity: `${profileId} identity`, revision: 1, agent: "claude",
+      provider: "anthropic", authMode: "anthropic-api-key",
+      ...(over.credentialRef === undefined ? {} : { metadata: { credentialRef: over.credentialRef } }),
+    });
+    if (over.archived) store.retireAccountProfile(profileId, "archived");
+  }
+
+  it("deletes a never-used archived account through the shared action in one step", async () => {
+    const { store, tools } = await setup();
+    seedDeleteAccount(store, "gone", { archived: true });
+    const mocked = await import("../admin.js");
+    const action = vi.mocked(mocked.deleteModelAccountAction);
+    const calls: RunCall[] = [];
+    const result = await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "gone" }, calls);
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toEqual(DELETED);
+    expect(JSON.parse(result.content[0].text)).toEqual(DELETED);
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(action.mock.calls[0][0]).toBe("gone");
+    expect(action.mock.calls[0][1]).toBe("system");
+    expect(calls).toEqual([expect.objectContaining({ name: "delete-model-account", options: { maxRetryAttempts: 1 } })]);
+    expect(store.getAccountProfile("gone")).toBeNull();
+  });
+
+  it("passes the human admin's email as the audit actor", async () => {
+    const { store, tools } = await setup();
+    seedDeleteAccount(store, "gone", { archived: true });
+    const mocked = await import("../admin.js");
+    const action = vi.mocked(mocked.deleteModelAccountAction);
+    await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "gone" }, [], {
+      kind: "human", email: "a@example.com", role: "admin", grants: [],
+    } as Caller);
+    expect(action.mock.calls[0][1]).toBe("a@example.com");
+    expect(store.getAccountProfile("gone")).toBeNull();
+  });
+
+  it("answers 404 for a second call after a success", async () => {
+    const { store, tools } = await setup();
+    seedDeleteAccount(store, "gone", { archived: true });
+    await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "gone" });
+    const result = await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "gone" });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({ refused: { status: 404, error: "account profile not found" } });
+    expect(store.getAccountProfile("gone")).toBeNull();
+  });
+
+  it.each([
+    { label: "an unknown account", seed: () => {}, args: { profileId: "missing" }, status: 404, error: "account profile not found", kept: false },
+    {
+      label: "an active account", seed: (store: typeof import("../agent-config-store.js")) => seedDeleteAccount(store, "gone"),
+      args: { profileId: "gone" }, status: 409, error: "only an archived account can be deleted", kept: true,
+    },
+    {
+      label: "an adopted account",
+      seed: (store: typeof import("../agent-config-store.js")) => seedDeleteAccount(store, "adopted-env-spare", { archived: true }),
+      args: { profileId: "adopted-env-spare" }, status: 409,
+      error: "this account is created from the environment and cannot be deleted", kept: true,
+    },
+    {
+      label: "an account with a stored key",
+      seed: async (store: typeof import("../agent-config-store.js")) => {
+        seedDeleteAccount(store, "gone", { archived: true });
+        const dedup = await import("../dedup.js");
+        dedup.getDb().prepare("INSERT INTO model_protected_secrets VALUES (?, x'00', x'00', x'00', 'k', 1)")
+          .run("model-account:gone");
+      },
+      args: { profileId: "gone" }, status: 409, error: "remove the stored key first", kept: true,
+    },
+    {
+      label: "an account a stage setting names",
+      seed: (store: typeof import("../agent-config-store.js")) => {
+        seedDeleteAccount(store, "gone");
+        store.setProjectStageConfig("AII", {
+          version: 1, mode: "legacy", stages: { implementation: { accountProfileId: "gone" } },
+        }, "seed");
+        store.retireAccountProfile("gone", "archived");
+      },
+      args: { profileId: "gone" }, status: 409, error: "the account was used and cannot be deleted; keep it archived", kept: true,
+    },
+  ])("keeps the status of a model account delete refusal for $label", async ({ seed, args, status, error, kept }) => {
+    const { store, tools } = await setup();
+    await seed(store);
+    const result = await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", args);
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({ refused: { status, error } });
+    if (kept) expect(store.getAccountProfile(args.profileId)).not.toBeNull();
+    else expect(store.getAccountProfile(args.profileId)).toBeNull();
+  });
+
+  it.each([
+    ["an extra field", { profileId: "gone", force: true }],
+    ["a missing profileId", {}],
+  ])("refuses %s on a model account delete at the SDK boundary", async (_label, args) => {
+    const { store, tools } = await setup();
+    seedDeleteAccount(store, "gone", { archived: true });
+    const calls: RunCall[] = [];
+    await expect(invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", args, calls)).rejects.toThrow("deserialize");
+    expect(calls).toEqual([]);
+    expect(store.getAccountProfile("gone")).toMatchObject({ status: "archived" });
+  });
+
+  it("refuses a human user without a step and leaves the account", async () => {
+    const { store, tools } = await setup();
+    seedDeleteAccount(store, "gone", { archived: true });
+    const calls: RunCall[] = [];
+    const result = await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "gone" }, calls, {
+      kind: "human", email: "u@example.com", role: "user", grants: [],
+    } as Caller);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("forbidden: delete_model_account requires the admin role");
+    expect(calls).toEqual([]);
+    expect(store.getAccountProfile("gone")).toMatchObject({ status: "archived" });
+  });
+
+  it("admits a control-plane token with the projects grant and refuses one with only read scope", async () => {
+    const { store, tools } = await setup();
+    seedDeleteAccount(store, "gone", { archived: true });
+    const mocked = await import("../admin.js");
+    const action = vi.mocked(mocked.deleteModelAccountAction);
+    const service = { kind: "service", email: null, role: "user", grants: ["projects"] } as Caller;
+    const result = await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "gone" }, [], service);
+    expect(result.isError).toBeUndefined();
+    expect(action.mock.calls[0][1]).toBe("control-plane");
+    expect(store.getAccountProfile("gone")).toBeNull();
+
+    seedDeleteAccount(store, "kept", { archived: true });
+    const calls: RunCall[] = [];
+    const refused = await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId: "kept" }, calls, {
+      kind: "service", email: null, role: "user", grants: [],
+    } as Caller);
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toBe("forbidden: delete_model_account requires the admin role");
+    expect(calls).toEqual([]);
+    expect(store.getAccountProfile("kept")).toMatchObject({ status: "archived" });
+  });
+
+  it.each([
+    { profileId: "gone", line: "profileId=gone" },
+    { profileId: "gone\nforged", line: "profileId=invalid" },
+  ])("audits a model account delete as $line", async ({ profileId, line }) => {
+    const { tools } = await setup();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    for (const caller of [SYSTEM_ADMIN, { kind: "human", email: "u@example.com", role: "user", grants: [] }]) {
+      log.mockClear();
+      await invokeModelTool(tools.deleteModelAccountTool, "delete_model_account", { profileId }, [], caller as Caller);
+      const lines = log.mock.calls.map(call => call.join(" ")).filter(text => text.includes("tool=delete_model_account"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(line);
+      expect(lines[0]).not.toContain("\n");
+    }
+  });
+
+  it("describes the permanent delete and its refusals", async () => {
+    const source = readFileSync("src/restate/tools.ts", "utf8");
+    const description = source.slice(source.indexOf("export const deleteModelAccountTool")).split("input:")[0];
+    for (const statement of [
+      "Delete a model account for ever",
+      "Only an archived account that was never used and holds no stored key can be deleted",
+      "A refusal with status 409 gives the reason",
+      "A refusal with status 404 means that the account does not exist, which is also the answer when a first call did the delete",
     ]) expect(description).toContain(statement);
   });
 
@@ -4293,7 +4466,7 @@ describe("model administration acceptance through shared actions", () => {
   it("routes every orchestratorTools handler through the MCP door and keeps documented counts accurate", async () => {
     const { tools } = await setup();
     const docs = readFileSync("docs/mcp-server.md", "utf8");
-    for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["update_model_account", tools.updateModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
+    for (const [name, handler] of [["add_model_account", tools.addModelAccountTool], ["update_model_account", tools.updateModelAccountTool], ["delete_model_account", tools.deleteModelAccountTool], ["set_project_stage", tools.setProjectStageTool], ["unpark_issue", tools.unparkIssueTool]] as const) {
       expect((tools.orchestratorTools as unknown as { service: Record<string, unknown> }).service[name]).toBe(handler);
       // unpark_issue is the sole user-role write (AII-2511); every other write is admin.
       expect(docs).toContain(`| \`${name}\` | ${name === "unpark_issue" ? "user" : "admin"} |`);
@@ -4301,8 +4474,8 @@ describe("model administration acceptance through shared actions", () => {
     const declarations = readFileSync("src/restate/tools.ts", "utf8");
     const writes = [...declarations.matchAll(/= tool\(\s*\{([\s\S]*?)\n  async \(/g)]
       .filter(([, options]) => options.includes('operation: "write"')).length;
-    expect(writes).toBe(33);
-    expect(docs).toContain("thirty-three declared write handlers");
+    expect(writes).toBe(34);
+    expect(docs).toContain("thirty-four declared write handlers");
     // The operation comes from the published metadata, never from a list in the door.
     expect(docs).toContain("the door keeps no tool list");
   });

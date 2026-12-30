@@ -1,5 +1,6 @@
 // The `structuredContent` shapes of the six model setup tools (AII-2520), of
-// `get_chatgpt_plan_status`, of `add_model_account` and of `update_model_account`. This module has no Restate import (docs/mcp-server.md
+// `get_chatgpt_plan_status`, of `add_model_account`, of `update_model_account` and of
+// `delete_model_account`. This module has no Restate import (docs/mcp-server.md
 // § "A tool that code calls"), so it declares its own backend enum rather than importing
 // `modelSettingsBackendSchema` from `src/restate/model-settings.ts`, which imports the SDK.
 import { z } from "zod";
@@ -78,6 +79,12 @@ export const AddModelAccountAnswerSchema = z.looseObject({
   profileStatus: z.string(),
 });
 
+/** `delete_model_account`: the deleted profile's id; the delete either happened or was refused. */
+export const DeleteModelAccountAnswerSchema = z.object({
+  profileId: z.string(),
+  deleted: z.literal(true),
+});
+
 /** A refusal answer.`error` and `code` are independently optional, as each source supplies them. */
 export const ModelSetupRefusalSchema = z.object({
   refused: z.object({
@@ -94,4 +101,5 @@ export type GetProjectStageSettingsAnswer = z.infer<typeof GetProjectStageSettin
 export type SetProjectStageAnswer = z.infer<typeof SetProjectStageAnswerSchema>;
 export type ChatGptPlanStatusAnswer = z.infer<typeof ChatGptPlanStatusAnswerSchema>;
 export type AddModelAccountAnswer = z.infer<typeof AddModelAccountAnswerSchema>;
+export type DeleteModelAccountAnswer = z.infer<typeof DeleteModelAccountAnswerSchema>;
 export type ModelSetupRefusal =z.infer<typeof ModelSetupRefusalSchema>;

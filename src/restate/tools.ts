@@ -84,6 +84,7 @@ import type {
   ChatGptPlanStatusAnswer,
   GetProjectStageSettingsAnswer,
   AddModelAccountAnswer,
+  DeleteModelAccountAnswer,
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
@@ -99,6 +100,7 @@ import { isActiveSelfDeploy, type SelfDeployDefinition, type SelfDeployRecord } 
 import {
   createModelAccountAction,
   patchModelAccountAction,
+  deleteModelAccountAction,
   putProjectAgentConfigAction,
   setProjectAgentModeAction,
   setProjectExecutionModeAction,
@@ -2277,6 +2279,8 @@ export const UpdateModelAccountArgsSchema = z.object({
   status: z.enum(["active", "disabled", "archived"]).optional(),
 }).strict();
 
+export const DeleteModelAccountArgsSchema = z.object({ profileId: z.string() }).strict();
+
 export const SetProjectStageArgsSchema = z.object({
   teamKey: z.string(),
   stage: z.enum(STAGE_NAMES),
@@ -2343,6 +2347,32 @@ export const updateModelAccountTool = tool(
     }
     return {
       structuredContent: result.body as AddModelAccountAnswer,
+      content: [{ type: "text", text: JSON.stringify(result.body) }],
+    };
+  },
+);
+
+export const deleteModelAccountTool = tool(
+  {
+    description: "Delete a model account for ever. Only an archived account that was never used and holds no stored key can be deleted. A refusal with status 409 gives the reason. A refusal with status 404 means that the account does not exist, which is also the answer when a first call did the delete.",
+    input: DeleteModelAccountArgsSchema,
+    grant: "projects",
+    role: "admin",
+    operation: "write",
+    auditDetail: (input) => `profileId=${auditValue(input.args.profileId)}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    const { profileId } = input.args;
+    const result = await ctx.run("delete-model-account", () =>
+      deleteModelAccountAction(profileId, auditActor(input.caller, "system"), modelAdminDeps()), { maxRetryAttempts: 1 });
+    if (result.status >= 400) {
+      return {
+        ...toolError(JSON.stringify(result)),
+        structuredContent: refusalDetail(result.status, result.body),
+      };
+    }
+    return {
+      structuredContent: result.body as DeleteModelAccountAnswer,
       content: [{ type: "text", text: JSON.stringify(result.body) }],
     };
   },
@@ -3280,6 +3310,7 @@ export const orchestratorTools = restate.service({
     update_project_settings: updateProjectSettingsTool,
     add_model_account: addModelAccountTool,
     update_model_account: updateModelAccountTool,
+    delete_model_account: deleteModelAccountTool,
     get_project_stage_settings: getProjectStageSettingsTool,
     get_chatgpt_plan_status: getChatGptPlanStatusTool,
     set_project_stage: setProjectStageTool,
