@@ -1257,11 +1257,12 @@ export function handleAdminRequest(
       // Invalid (non-numeric) values are ignored rather than rejected.
       const since = sinceRaw && Number.isFinite(Number(sinceRaw)) ? Number(sinceRaw) : undefined;
       const until = untilRaw && Number.isFinite(Number(untilRaw)) ? Number(untilRaw) : undefined;
-      // The machine nonce is a credential: /api/token trades it for an installation token, and
-      // this route is now open to every user through the Pipelines grant. listLog() keeps the
-      // field for the launch and recovery code; the route never sends it.
-      const jobs = listLog({ since, until }).map(({ machineNonce: _machineNonce, ...job }) => job);
-      json(res, 200, jobs);
+      // The machine nonce is a credential: POST /api/token trades it for an installation token.
+      // The Pipelines grant opens this route to every user by default, so a non-admin answer
+      // omits it while an admin keeps the unchanged response. listLog() keeps the field for the
+      // launch and recovery code.
+      const jobs = listLog({ since, until });
+      json(res, 200, gate.role === "admin" ? jobs : jobs.map(({ machineNonce: _machineNonce, ...job }) => job));
       return true;
     }
 
