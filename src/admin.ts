@@ -90,7 +90,7 @@ import { listParked, unpark } from "./dispatch-breaker.js";
 import { createSession, accessCodeMatches, authenticateAdminRequest, type AdminGate, type SessionIdentity } from "./admin-session.js";
 import { getEffectiveAllowlist, getEnvAllowlist, listAccessEntries, parseAccessEntries, saveAccessEntries, type AccessRole } from "./access-entries.js";
 import { listAccessChanges } from "./access-audit.js";
-import { listGrantedPages, PAGE_ROUTES, savePageGrants } from "./access-page-grants.js";
+import { listGrantedPages, pageGrantsSource, PAGE_ROUTES, savePageGrants } from "./access-page-grants.js";
 import type { SelfDeployClient, SelfDeployOptions, SelfDeployStatus } from "./restate/self-deploy.js";
 import { extractSource, parseKgSourceRepo } from "./deploy.js";
 import { getStardogValues, setStardogValues, validateStardogValues } from "./kg-graph-source.js";
@@ -1257,7 +1257,11 @@ export function handleAdminRequest(
       // Invalid (non-numeric) values are ignored rather than rejected.
       const since = sinceRaw && Number.isFinite(Number(sinceRaw)) ? Number(sinceRaw) : undefined;
       const until = untilRaw && Number.isFinite(Number(untilRaw)) ? Number(untilRaw) : undefined;
-      json(res, 200, listLog({ since, until }));
+      // The machine nonce is a credential: /api/token trades it for an installation token, and
+      // this route is now open to every user through the Pipelines grant. listLog() keeps the
+      // field for the launch and recovery code; the route never sends it.
+      const jobs = listLog({ since, until }).map(({ machineNonce: _machineNonce, ...job }) => job);
+      json(res, 200, jobs);
       return true;
     }
 
@@ -3750,7 +3754,7 @@ function handleGetAccessGrants(res: http.ServerResponse, identity: SessionIdenti
   }
   // Grantable comes from the route table rather than the navigation one: a page is grantable
   // precisely because someone declared what it may read.
-  json(res, 200, { granted: listGrantedPages(), grantable: Object.keys(PAGE_ROUTES) });
+  json(res, 200, { granted: listGrantedPages(), grantable: Object.keys(PAGE_ROUTES), source: pageGrantsSource() });
 }
 
 async function handlePostAccessGrants(

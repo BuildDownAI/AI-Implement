@@ -32,6 +32,7 @@ export const accessHtml = `
       <button class="card card-action" id="grants-section" onclick="openGrantEditor()">
         <span class="card-action-title">Manage user page access${icon("chevronRight", 14)}</span>
         <span class="field-hint">Users always reach the MCP server. Choose which admin pages they can open as well &#x2014; the same set applies to every user.</span>
+        <span class="field-hint" id="grants-default-note"></span>
       </button>
     </div>
 
@@ -589,6 +590,11 @@ export const accessScript = `
     // A stored row for a page that is no longer grantable grants nothing; keeping it in the draft
     // would make the server reject every save with 'not grantable'.
     grants.granted = (payload.granted || []).filter(function (k) { return grants.grantable.indexOf(k) !== -1; });
+    // The text is set with textContent, never markup: it is not HTML. It clears after a save,
+    // because applyGrants runs again with the new source.
+    document.getElementById('grants-default-note').textContent = payload.source === 'default'
+      ? 'Default pages are in force. No grant set is saved yet.'
+      : '';
   }
 
   async function saveGrants() {

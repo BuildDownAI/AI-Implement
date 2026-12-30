@@ -211,7 +211,7 @@ The overlay scripts are not pages: they never call `registerPage` and have no ro
 4. Not signed in: `renderLogin()` reads `GET /api/auth/providers` to draw the SSO buttons, the deprecated access-code box, and the "nobody can administer" notice, then shows the login panel.
 5. `startRouting()` sets the router live, shows the route from `location.hash`, and opens a filesystem issue if the URL names one. Until then every `hashchange` is ignored, because an init runs once and must not render against an unknown role.
 
-`readHash()` accepts a hash only when it names a visible nav item. Otherwise it falls back to `overview` when that is visible, then to the first visible item, then to `no-access`, the section that tells a user with no grants that nothing has been shared yet. So a hidden page cannot be reached by typing its hash either.
+`readHash()` accepts a hash only when it names a visible nav item. Otherwise it falls back to `overview` when that is visible, then to the first visible item, then to `no-access`, the section that tells a user with a saved empty grant set (or no visible page) that nothing has been shared yet. So a hidden page cannot be reached by typing its hash either.
 
 `show(route)` toggles each section's `hidden` attribute and each nav item's `active` class, and runs the route's init the first time the route is shown, never again. Nothing is torn down on navigation: a page that starts a poll in its init (Overview, Runners and Deployments every 30 seconds, Knowledge Graph Pipelines every 15 seconds, Issues and Blockers every 60 seconds, among others) keeps polling after you leave it.
 
@@ -220,6 +220,8 @@ The nav is computed once, at sign-in. A grant changed mid-session shows up after
 ## Access in the SPA
 
 **A page is grantable exactly when it has an entry in `PAGE_ROUTES`** (`src/access-page-grants.ts`), which maps the route key to the API paths that page may read. The grantable set is `Object.keys(PAGE_ROUTES)`: `GET /api/access-grants` returns it as `grantable`, and `POST /api/access-grants` refuses any key outside it with 400 `not grantable: …`. A page with no entry is admin-only, whatever the sidebar says.
+
+**Until an admin saves a grant set, the set in force is `DEFAULT_GRANTED_PAGES`** in the same module: Issues, Pipelines, Pull requests, Blockers, Pipelines & steps, Sessions, Reaper, Audit log, Customizations. Reports (dollar values) and Setup (check detail and fix, ADR 047) stay closed until an admin grants them. `GET /api/access-grants` answers `source` — `default` or `stored` — beside `granted` and `grantable`, and the Access page shows the default notice while the source is `default`. A save, including an empty one, stores the marker that makes the set `stored`; the full state table is [access-model.md](access-model.md) § "Page grants".
 
 `grantBlocker` in `sidebar.ts` is presentation only. The grant editor on the Access page lists the grantable pages as checkboxes and, under "Some pages can never be granted", every page that carries a `grantBlocker` with its reason. Every nav item has exactly one of the two, a `PAGE_ROUTES` entry or a `grantBlocker`, so the editor lists every page; `sidebar.test.ts` fails a route with neither or with both.
 

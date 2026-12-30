@@ -512,7 +512,7 @@ describe("admin session-identity endpoint", () => {
       provider: null,
       authMethod: "access-code",
       role: "admin",
-      grantedPages: [],
+      grantedPages: accessGrants.DEFAULT_GRANTED_PAGES,
     });
   });
 
@@ -532,7 +532,7 @@ describe("admin session-identity endpoint", () => {
       authMethod: "sso",
       // ada is an admin via OAUTH_ALLOWED_EMAILS; grantedPages is what users may see, not what she can.
       role: "admin",
-      grantedPages: [],
+      grantedPages: accessGrants.DEFAULT_GRANTED_PAGES,
     });
   });
 
@@ -6454,9 +6454,21 @@ describe("per-page grants", () => {
   }
 
   describe("enforcement at the gate", () => {
-    it("refuses a user every page while nothing is granted", async () => {
-      const res = await request("/api/dedup", "GET", "secret", undefined, userSession());
-      expect(res.statusCode).toBe(403);
+    it("admits a user to the default pages while nothing is granted, and still refuses a page outside them", async () => {
+      const token = userSession();
+      expect((await request("/api/dedup", "GET", "secret", undefined, token)).statusCode).toBe(200);
+      expect((await request("/api/setup-checks", "GET", "secret", undefined, token)).statusCode).toBe(403);
+    });
+
+    it("never sends a job's machine nonce to a user on the default pages", async () => {
+      log.appendLog({ issueId: "AII-1", issueIdentifier: "AII-1", repo: "org/repo", machineNonce: "nonce-secret", status: "running" });
+      const res = await request("/api/log", "GET", "secret", undefined, userSession());
+      expect(res.statusCode).toBe(200);
+      const body = JSON.parse(res.body);
+      expect(body).toHaveLength(1);
+      expect(body[0].issueId).toBe("AII-1");
+      expect(res.body).not.toContain("machineNonce");
+      expect(res.body).not.toContain("nonce-secret");
     });
 
     it("admits a user to a granted page's own path", async () => {
@@ -6543,6 +6555,19 @@ describe("per-page grants", () => {
       expect(body.grantable).not.toContain("access");
     });
 
+    it("reports the default source before a save and the stored source after one", async () => {
+      const token = adminSsoSession();
+      const before = JSON.parse((await request("/api/access-grants", "GET", "secret", undefined, token)).body);
+      expect(before.source).toBe("default");
+      expect(before.granted).toEqual(accessGrants.DEFAULT_GRANTED_PAGES);
+      const saved = await request("/api/access-grants", "POST", "secret", { pages: [] }, token);
+      expect(saved.statusCode).toBe(200);
+      expect(JSON.parse(saved.body).source).toBe("stored");
+      const after = JSON.parse((await request("/api/access-grants", "GET", "secret", undefined, token)).body);
+      expect(after.source).toBe("stored");
+      expect(after.granted).toEqual([]);
+    });
+
     it("lists no Journal page and still saves a grant while a stale journal row is stored", async () => {
       dedup.getDb().prepare("INSERT INTO access_page_grants (page, granted_at, granted_by) VALUES ('journal', 'now', 'ada@eudoxus.ai')").run();
       const token = adminSsoSession();
@@ -6566,7 +6591,7 @@ describe("per-page grants", () => {
       const res = await request("/api/access-grants", "POST", "secret", { pages: ["issues", "settings"] }, adminSsoSession());
       expect(res.statusCode).toBe(400);
       expect(JSON.parse(res.body).error).toMatch(/not grantable: settings/);
-      expect(accessGrants.listGrantedPages()).toEqual([]);
+      expect(accessGrants.listPageGrants()).toEqual([]);
     });
 
     it("refuses a body that is not a list of page keys", async () => {

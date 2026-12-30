@@ -73,7 +73,7 @@ An address entry outranks a domain entry: it is the more specific grant, and the
 
 ## Roles
 
-`admin` may use every admin route, every declared `/mcp` write tool, and privileged `/mcp` reads whose handler role is `admin`. `user` may sign in, reach every user-role `/mcp` read tool, and open the read paths of whichever admin pages have been granted; every other `/api/` route answers 403, except the identity probe the SPA needs in order to know it is signed in, and a declared `/mcp` tool above the caller's role answers a role error. Nothing is granted until someone grants it, so a new deployment starts with `user` meaning user-role `/mcp` reads and nothing else. See [Page grants](#page-grants).
+`admin` may use every admin route, every declared `/mcp` write tool, and privileged `/mcp` reads whose handler role is `admin`. `user` may sign in, reach every user-role `/mcp` read tool, and open the read paths of the admin pages in the grant set in force — the default pages until an admin saves a set, then the saved one; every other `/api/` route answers 403, except the identity probe the SPA needs in order to know it is signed in, and a declared `/mcp` tool above the caller's role answers a role error. A new deployment therefore starts with `user` meaning user-role `/mcp` reads plus the nine default pages. See [Page grants](#page-grants).
 
 **A domain never confers `admin`, at any point — including while the environment seed is in force.** A domain grant asserts only that someone shares a domain with an operator, which an identity provider will issue to anyone it admits there: contractors, service accounts, a departed employee whose account still resolves. Granting administration on that basis turns authorization from a decision about a person into an attribute check, and the audit trail then records who acted while nobody ever decided that person could act. Adding one address is the entire cost of avoiding that.
 
@@ -81,7 +81,7 @@ An access-code session has no entry to take a role from and is treated as `admin
 
 ### A seed with no admin
 
-A deployment configured with `OAUTH_ALLOWED_DOMAINS` alone admits everyone as `user`, so signing in succeeds and the whole admin UI answers 403. That is a **misconfiguration, not a lockout** — the recovery command is not involved, and the fix is to set `OAUTH_ALLOWED_EMAILS` and restart.
+A deployment configured with `OAUTH_ALLOWED_DOMAINS` alone admits everyone as `user`, so signing in succeeds and each user opens the default pages, while every admin-only page and every admin-only route answers 403. That is a **misconfiguration, not a lockout** — the recovery command is not involved, and the fix is to set `OAUTH_ALLOWED_EMAILS` and restart.
 
 It is surfaced three ways, because the symptom otherwise looks like a broken UI rather than a setting: a `[main]` warning at boot, a banner on the sign-in page, and this document. A stored list cannot reach that state at all — the last-admin guard refuses a save that would leave it without one.
 
@@ -108,7 +108,18 @@ A person who signs in through the `builddown` provider is admitted on the `build
 
 ## Page grants
 
-What a `user` may open beyond `/mcp`. Stored one row per page in `access_page_grants`, edited from the **User page access** control on `/admin#access` or with the `set_user_page_grants` tool, and **empty until someone grants something**.
+What a `user` may open beyond `/mcp`. Stored one row per page in `access_page_grants`, edited from the **User page access** control on `/admin#access` or with the `set_user_page_grants` tool. Until an admin saves a set, `DEFAULT_GRANTED_PAGES` in `src/access-page-grants.ts` is in force: **Issues, Pipelines, Pull requests, Blockers, Pipelines & steps, Sessions, Reaper, Audit log, Customizations**. Two grantable pages are left out — **Reports**, which shows dollar values, and **Setup**, whose check detail and fix [ADR 047](adr/047-orchestrator-setup-checks-only-read-and-what-they-show-depends-on-who-can-reach-an-admin.md) makes the operator's decision. A page added to `PAGE_ROUTES` later is not in the default until someone adds it to that constant, so a new page stays closed.
+
+A save replaces the default with the stored rows, including an empty save, so an admin can close every page. That is why the set has a **saved marker**: without it, "no rows" would be indistinguishable from "never saved" and the default would return.
+
+| Saved marker (`settings` row `access_page_grants_saved`) | Stored `access_page_grants` rows | Set in force | `pageGrantsSource()` |
+|---|---|---|---|
+| absent | none | `DEFAULT_GRANTED_PAGES` | `default` |
+| absent | one or more | the stored rows | `stored` |
+| present | none | no pages | `stored` |
+| present | one or more | the stored rows | `stored` |
+
+Row 2 is an orchestrator where an admin saved grants before this default existed; its set does not change. `listPageGrants()` always returns the stored rows with their provenance, and `listGrantedPages()` returns the set in force.
 
 **Grants are global, not per-person.** One set applies to every `user` on the orchestrator. Per-user grants are unbuilt; the table is keyed on the page alone.
 
@@ -116,15 +127,15 @@ What a `user` may open beyond `/mcp`. Stored one row per page in `access_page_gr
 
 **Grantability is a property of the page, and lives only on the server.** `PAGE_ROUTES` in `src/access-page-grants.ts` maps each grantable page to the exact API paths it may read, and is the single definition of what can be granted — a page is grantable *because* someone declared what it reads. Two consequences follow without anyone maintaining a second list: a page added to the sidebar is ungrantable until it appears there, and an endpoint added later is Admin-only until it is listed.
 
-Currently grantable: Issues, Pipelines, Pull requests, Blockers, Reports, Pipelines & steps, Sessions, Reaper, Audit log, Customizations. Read the constant rather than this sentence when it matters.
+Currently grantable: Issues, Pipelines, Pull requests, Blockers, Reports, Pipelines & steps, Setup, Sessions, Reaper, Audit log, Customizations. Read the constant rather than this sentence when it matters.
 
 **A grant admits exact paths by `GET`, and nothing else.** Prefix matching is deliberately unsupported, because a prefix would also grant sub-paths added under it later — the opposite of failing closed. The useful consequence is that every mutating route stays Admin-only for free: `DELETE /api/dedup/{id}` is refused for a user holding the Audit grant, without anyone having to enumerate it.
 
-**A page grant can include a read path that another page also uses, and granting that page then exposes that data too.** The current case: the Reports grant includes `/api/log`, the read behind the Pipelines page's Jobs card, so the Reports page can show the Agent attribution card. A user granted only Reports can therefore read the whole job log. The operator accepted this on 2026-10-09 ([AII-972](https://linear.app/eudoxus/issue/AII-972/show-agent-attribution-and-usage-availability-in-reports), PR #963); it is a decision, not an accident. Before adding a shared path to a grant, check what else that path returns.
+**A page grant can include a read path that another page also uses, and granting that page then exposes that data too.** The current case: the Reports grant includes `/api/log`, the read behind the Pipelines page's Jobs card, so the Reports page can show the Agent attribution card. A user granted only Reports can therefore read the whole job log, as can a user on the default pages, since Pipelines is one of them. Those rows carry a cost field that the Pipelines page does not display. The route omits each job's `machineNonce`, the credential `POST /api/token` trades for an installation token, so the read cannot be turned into one. The operator accepted the cost exposure on 2026-10-09 ([AII-972](https://linear.app/eudoxus/issue/AII-972/show-agent-attribution-and-usage-availability-in-reports), PR #963); it is a decision, not an accident. Before adding a shared path to a grant, check what else that path returns.
 
 ### What grants do not restrict
 
-**Page grants govern the admin UI. They do not govern what a user can read.** User-role `/mcp` reads are open to every allowlisted identity — a `user` granted nothing still reaches the project inventory, fleet report, tenant health, runner mode, and in-flight jobs. "Granted nothing" therefore means "no admin pages", never "sees nothing", and an operator deciding what to grant should treat user-role MCP reads as the floor rather than the ceiling. Privileged read tools, such as review-fix attempt/activity inspection, may still require `admin`. What a `user` can write over `/mcp` is the declared user-role writes — today only `unpark_issue`; every other write tool requires `admin` or a matching control-plane grant, except the two grant-only tools (`deliver_github_webhook`, `set_builddown_access`), which admit only a control-plane token that holds their grant and refuse an `admin`; each role is resolved on every call, and everything else that mutates stays on the admin API (see [mcp-server.md](mcp-server.md), ADR 015).
+**Page grants govern the admin UI. They do not govern what a user can read.** User-role `/mcp` reads are open to every allowlisted identity — a `user` granted nothing still reaches the project inventory, fleet report, tenant health, runner mode, and in-flight jobs. "Granted nothing" now takes a saved empty set, since a new deployment starts with the default pages; it means "no admin pages", never "sees nothing", and an operator deciding what to grant should treat user-role MCP reads as the floor rather than the ceiling. Privileged read tools, such as review-fix attempt/activity inspection, may still require `admin`. What a `user` can write over `/mcp` is the declared user-role writes — today only `unpark_issue`; every other write tool requires `admin` or a matching control-plane grant, except the two grant-only tools (`deliver_github_webhook`, `set_builddown_access`), which admit only a control-plane token that holds their grant and refuse an `admin`; each role is resolved on every call, and everything else that mutates stays on the admin API (see [mcp-server.md](mcp-server.md), ADR 015).
 
 This does not defeat the credential rule below: MCP's project listing selects its fields explicitly and omits `extraEnv`, so the runner environment values never leave through it.
 
@@ -149,7 +160,7 @@ These markers are **cosmetic only**. Each control calls a route that exact-path 
 Three behaviors are worth knowing before reading `src/admin-ui/`:
 
 - **The router does not route until the session identity has resolved.** A page's init runs exactly once, so a page rendered against an unknown role would keep that render for the life of the tab. `auth.js` calls `startRouting()` once the identity is known, and the router ignores every hashchange before that.
-- **Ungranted nav items are hidden, not removed**, and the router treats a hidden item as unreachable — so typing the hash gains nothing over clicking. A `user` granted nothing lands on a page explaining that state rather than a blank panel.
+- **Ungranted nav items are hidden, not removed**, and the router treats a hidden item as unreachable — so typing the hash gains nothing over clicking. A `user` with a saved empty set (or no visible page) lands on a page explaining that state rather than a blank panel.
 - **The sidebar is computed once, at sign-in.** A grant changed mid-session does not appear until the user reloads. The server enforces the new set immediately either way, so the stale nav can only under-offer, never over-permit.
 
 ## Binding
@@ -187,7 +198,7 @@ The list is held in memory, so the re-check costs no query. It is re-read in two
 
 That second case is why recovery needs no restart. It also means a hand-edit of the database converges within a poll instead of never.
 
-**Grants are not cached, and deliberately so.** They are read from the table on each request that needs them, which is only ever a non-admin's — the admin check short-circuits before the read. A grant therefore takes effect on the next request with no window at all, and the query is confined to the sessions that a cache would have been protecting.
+**Grants are not cached, and deliberately so.** They are read from the table on each request that needs them, which is only ever a non-admin's — the admin check short-circuits before the read. The saved marker in `settings` is read on that same path, uncached too. A grant therefore takes effect on the next request with no window at all, and the query is confined to the sessions that a cache would have been protecting.
 
 ## Failure behavior
 
