@@ -62,6 +62,7 @@ import {
   type ResolveStageAgentConfigInput,
 } from "./agent-config.js";
 import {
+  deleteAccountProfile,
   getAccountProfile,
   getOrchestratorDefaults,
   getProjectStageConfig,
@@ -1170,6 +1171,12 @@ export function handleAdminRequest(
     const modelAccountMatch = url.match(/^\/api\/model-accounts\/([^/]+)$/);
     if (modelAccountMatch && method === "PATCH") {
       runAsync(res, handlePatchModelAccount(req, res, decodeURIComponent(modelAccountMatch[1]), deps));
+      return true;
+    }
+    if (modelAccountMatch && method === "DELETE") {
+      const actor = gate.identity?.email ?? "access-code";
+      runAsync(res, deleteModelAccountAction(decodeURIComponent(modelAccountMatch[1]), actor, deps)
+        .then((result) => json(res, result.status, result.body)));
       return true;
     }
     const credentialMatch = url.match(/^\/api\/model-accounts\/([^/]+)\/credential$/);
@@ -4874,6 +4881,39 @@ export async function patchModelAccountAction(
       }
     }
     return saveAccountWriteAction(deps, profileId, head.revision + 1, merged, 200);
+  });
+}
+
+/** True when a secret or a binding exists for any reference the account has ever had, also a detached one. */
+function accountHoldsStoredKey(profileId: string): boolean {
+  const revisions = getDb().prepare("SELECT profile_revision FROM model_account_profile_revisions WHERE profile_id = ?").all(profileId) as
+    { profile_revision: number }[];
+  const refs = [`model-account:${profileId}`, ...revisions.map((r) => lookupCredentialReference(profileId, r.profile_revision))];
+  const secret = getDb().prepare("SELECT 1 FROM model_protected_secrets WHERE secret_ref = ?");
+  return refs.some((ref) => ref !== null && (readKeyBinding(ref) !== undefined || secret.get(ref) !== undefined));
+}
+
+const ACCOUNT_USED_REFUSED = "the account was used and cannot be deleted; keep it archived";
+const ACCOUNT_NOT_ARCHIVED_REFUSED = "only an archived account can be deleted";
+
+export async function deleteModelAccountAction(
+  profileId: string, actor: string, _deps: AdminDeps,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  return mutateModelAccounts(async () => {
+    const notFound = { status: 404, body: { error: "account profile not found" } };
+    const head = getAccountProfile(profileId);
+    if (!head) return notFound;
+    if (head.status !== "archived") return { status: 409, body: { error: ACCOUNT_NOT_ARCHIVED_REFUSED } };
+    if (profileId.startsWith("adopted-env-")) {
+      return { status: 409, body: { error: "this account is created from the environment and cannot be deleted" } };
+    }
+    if (accountHoldsStoredKey(profileId)) return { status: 409, body: { error: "remove the stored key first" } };
+    const result = deleteAccountProfile(profileId);
+    if (result === "not_found") return notFound;
+    if (result === "not_archived") return { status: 409, body: { error: ACCOUNT_NOT_ARCHIVED_REFUSED } };
+    if (result === "in_use") return { status: 409, body: { error: ACCOUNT_USED_REFUSED } };
+    console.log(`[admin] model-account delete actor=${actor} profile=${profileId}`);
+    return { status: 200, body: { profileId, deleted: true } };
   });
 }
 

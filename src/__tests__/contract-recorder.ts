@@ -162,6 +162,7 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   set_model_settings: "src/__tests__/model-setup-contract.test.ts",
   add_model_account: "src/__tests__/model-setup-contract.test.ts",
   update_model_account: "src/__tests__/model-setup-contract.test.ts",
+  delete_model_account: "src/__tests__/model-setup-contract.test.ts",
   add_project: "src/__tests__/project-tools-contract.test.ts",
   create_issue: "src/__tests__/project-tools-contract.test.ts",
   list_projects: "src/__tests__/project-tools-contract.test.ts",

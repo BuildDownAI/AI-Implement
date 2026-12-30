@@ -1,5 +1,6 @@
 // The recorded exchanges of the six model setup tools (AII-2520), of
-// `get_chatgpt_plan_status`, of `add_model_account`, of `update_model_account`, and the `baseline-*`
+// `get_chatgpt_plan_status`, of `add_model_account`, of `update_model_account`, of
+// `delete_model_account`, and the `baseline-*`
 // exchanges the control plane replays when it applies the BuildDown baseline to a project
 // (AII-2601, CON-350): each docs/contracts/<tool>/<scenario>.json holds one
 // `{ request, status, response }` made through the real route as the control-plane `service`
@@ -13,6 +14,7 @@ import { TerminalError } from "@restatedev/restate-sdk";
 import { z } from "zod";
 import {
   AddModelAccountArgsSchema,
+  DeleteModelAccountArgsSchema,
   GetAbTestShareArgsSchema,
   GetChatGptPlanStatusArgsSchema,
   GetModelSettingsArgsSchema,
@@ -26,6 +28,7 @@ import {
   AbTestShareAnswerSchema,
   AddModelAccountAnswerSchema,
   ChatGptPlanStatusAnswerSchema,
+  DeleteModelAccountAnswerSchema,
   GetModelSettingsAnswerSchema,
   GetProjectStageSettingsAnswerSchema,
   ModelSetupRefusalSchema,
@@ -105,6 +108,7 @@ const ARG_SCHEMAS = {
   get_chatgpt_plan_status: GetChatGptPlanStatusArgsSchema,
   add_model_account: AddModelAccountArgsSchema,
   update_model_account: UpdateModelAccountArgsSchema,
+  delete_model_account: DeleteModelAccountArgsSchema,
 } as const;
 
 let config: typeof import("../config.js");
@@ -688,6 +692,84 @@ describe("update_model_account", () => {
       content: [{ type: "text", text: "forbidden: update_model_account requires the admin role" }],
     });
     expect(store.getAccountProfile(SEED.profileId)).toEqual(SEEDED_HEAD);
+    checkExchange(TOOL, "read-scope-refused", recorded);
+  });
+});
+
+describe("delete_model_account", () => {
+  const TOOL = "delete_model_account";
+  const record = (args: Record<string, unknown>, scope = "orchestrator:projects") =>
+    recordExchange(TOOL, { args }, { scope });
+
+  function seedAccount(profileId: string, status: "active" | "archived" = "active"): void {
+    store.saveAccountProfileRevision({
+      profileId, revision: 1, identity: `${profileId} identity`, agent: "claude",
+      provider: "anthropic", authMode: "anthropic-api-key",
+    });
+    if (status === "archived") store.retireAccountProfile(profileId, "archived");
+  }
+
+  it("records the delete of an archived, never-used account", async () => {
+    seedAccount("delete-ok", "archived");
+    const recorded = await record({ profileId: "delete-ok" });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBeFalsy();
+    const answer = expectAnswer(recorded, DeleteModelAccountAnswerSchema);
+    expect(answer).toEqual({ profileId: "delete-ok", deleted: true });
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify(answer));
+    expect(store.getAccountProfile("delete-ok")).toBeNull();
+    checkExchange(TOOL, "ok", recorded);
+  });
+
+  it("records an unknown profile", async () => {
+    const recorded = await record({ profileId: "delete-missing" });
+    const error = "account profile not found";
+    expectRefusal(recorded, 404, error);
+    expect(recorded.response.body.content[0].text).toBe(JSON.stringify({ status: 404, body: { error } }));
+    checkExchange(TOOL, "profile-not-found", recorded);
+  });
+
+  it("records an active account, which stays", async () => {
+    seedAccount("delete-active");
+    const recorded = await record({ profileId: "delete-active" });
+    const error = "only an archived account can be deleted";
+    expectRefusal(recorded, 409, error);
+    expect(store.getAccountProfile("delete-active")).toMatchObject({ profileId: "delete-active", status: "active" });
+    checkExchange(TOOL, "not-archived", recorded);
+  });
+
+  it("records an archived account a stage setting names", async () => {
+    seedAccount("delete-in-use");
+    store.setProjectStageConfig("DELETE", {
+      version: 1, mode: "legacy", stages: { implementation: { accountProfileId: "delete-in-use" } },
+    }, "seed");
+    store.retireAccountProfile("delete-in-use", "archived");
+    const recorded = await record({ profileId: "delete-in-use" });
+    const error = "the account was used and cannot be deleted; keep it archived";
+    expectRefusal(recorded, 409, error);
+    expect(store.getAccountProfile("delete-in-use")).toMatchObject({ profileId: "delete-in-use", status: "archived" });
+    checkExchange(TOOL, "in-use", recorded);
+  });
+
+  it("records an argument the strict schema refuses", async () => {
+    seedAccount("delete-invalid", "archived");
+    const recorded = await record({ profileId: "delete-invalid", force: true });
+    expect(recorded.response.status).toBe(200);
+    expect(recorded.response.body.isError).toBe(true);
+    expect(recorded.response.body.content[0].text).toMatch(/^400 /);
+    expect(recorded.response.body.structuredContent).toBeUndefined();
+    expect(store.getAccountProfile("delete-invalid")).toMatchObject({ status: "archived" });
+    checkExchange(TOOL, "invalid-args", recorded);
+  });
+
+  it("records a token without the projects grant as forbidden", async () => {
+    seedAccount("delete-refused", "archived");
+    const recorded = await record({ profileId: "delete-refused" }, "orchestrator:read");
+    expect(recorded.response.body).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "forbidden: delete_model_account requires the admin role" }],
+    });
+    expect(store.getAccountProfile("delete-refused")).toMatchObject({ status: "archived" });
     checkExchange(TOOL, "read-scope-refused", recorded);
   });
 });

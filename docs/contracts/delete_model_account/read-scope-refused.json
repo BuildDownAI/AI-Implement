@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "profileId": "delete-refused"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "forbidden: delete_model_account requires the admin role"
+      }
+    ],
+    "isError": true
+  }
+}

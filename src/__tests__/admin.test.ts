@@ -7972,6 +7972,7 @@ describe("model accounts and stage configuration (AII-962)", () => {
     for (const [url, method, body] of [
       ["/api/model-accounts", "POST", profileBody({ profileId: "x1" })],
       ["/api/model-accounts/oai-1", "PATCH", { status: "disabled" }],
+      ["/api/model-accounts/oai-1", "DELETE", undefined],
       ["/api/agent-defaults", "PUT", defaults],
       ["/api/mappings/APP/agent-config", "PUT", { stages: {} }],
     ] as const) {
@@ -9101,6 +9102,166 @@ describe("model accounts and stage configuration (AII-962)", () => {
       expect((await call(url("oai-1"), "PUT", u, { apiKey: KEY })).status).toBe(403);
       expect((await call(url("oai-1"), "DELETE", u)).status).toBe(403);
       expect(count("model_protected_secrets")).toBe(0);
+    });
+  });
+
+  describe("deleting an account (AII-2628)", () => {
+    const KEY = "sk-synthetic-sentinel-2628";
+    const REF = "model-account:spare-key";
+    const NOT_FOUND = { error: "account profile not found" };
+    const NOT_ARCHIVED = { error: "only an archived account can be deleted" };
+    const FROM_ENVIRONMENT = { error: "this account is created from the environment and cannot be deleted" };
+    const STORED_KEY = { error: "remove the stored key first" };
+    const USED = { error: "the account was used and cannot be deleted; keep it archived" };
+    const saved = process.env.RUNNER_TOKEN_SECRET;
+    beforeEach(() => { process.env.RUNNER_TOKEN_SECRET = "test-runner-token-secret-2628"; });
+    afterEach(() => {
+      if (saved === undefined) delete process.env.RUNNER_TOKEN_SECRET; else process.env.RUNNER_TOKEN_SECRET = saved;
+      vi.restoreAllMocks();
+    });
+
+    const url = (id: string) => `/api/model-accounts/${id}`;
+    const create = async (t: string, over: Record<string, unknown> = {}) => {
+      const body = profileBody({ profileId: "spare-1", credentialRef: undefined, ...over });
+      expect((await call("/api/model-accounts", "POST", t, body)).status).toBe(201);
+    };
+    const patch = async (t: string, body: Record<string, unknown>, id = "spare-1") => {
+      expect((await call(url(id), "PATCH", t, body)).status).toBe(200);
+    };
+    const archive = (t: string, id = "spare-1") => patch(t, { status: "archived" }, id);
+    const insertSecret = (ref: string) =>
+      dedup.getDb().prepare("INSERT INTO model_protected_secrets VALUES (?, x'00', x'00', x'00', 'k', 1)").run(ref);
+    const insertBinding = (ref: string) =>
+      dedup.getDb().prepare("INSERT INTO key_bindings VALUES (?, 'openai/openai-api-key', 1)").run(ref);
+    const stored = () => JSON.stringify(["model_protected_secrets", "key_bindings"]
+      .map((table) => dedup.getDb().prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()));
+    const rows = () => [count("model_account_profiles"), count("model_account_profile_revisions")];
+    const logSpy = () => vi.spyOn(console, "log").mockImplementation(() => {});
+    const deleteLines = (log: ReturnType<typeof logSpy>) =>
+      log.mock.calls.map((args) => args.join(" ")).filter((line) => line.includes("model-account delete"));
+
+    async function expectRefusal(t: string, id: string, status: number, body: Record<string, unknown>) {
+      const before = [rows(), stored()];
+      const log = logSpy();
+      const r = await call(url(id), "DELETE", t);
+      expect([r.status, r.json]).toEqual([status, body]);
+      expect(deleteLines(log)).toEqual([]);
+      expect([rows(), stored()]).toEqual(before);
+      log.mockRestore();
+    }
+
+    it("deletes a never-used archived account once, logs it and stops listing it", async () => {
+      const t = await seed();
+      await create(t);
+      await archive(t);
+      insertSecret("model-account:someone-else");
+      insertBinding("model-account:someone-else");
+      const before = stored();
+      const log = logSpy();
+      const r = await call(url("spare-1"), "DELETE", t);
+      expect([r.status, r.json]).toEqual([200, { profileId: "spare-1", deleted: true }]);
+      expect(deleteLines(log)).toEqual(["[admin] model-account delete actor=ada@eudoxus.ai profile=spare-1"]);
+      log.mockRestore();
+      expect(rows()).toEqual([1, 1]);
+      expect(stored()).toBe(before);
+      const list = await call("/api/model-accounts", "GET", t);
+      expect(list.json.accounts.map((a: { profileId: string }) => a.profileId)).toEqual(["oai-1"]);
+      await expectRefusal(t, "spare-1", 404, NOT_FOUND);
+    });
+
+    it("answers 404 for an unknown account", async () => {
+      await expectRefusal(adminTok(), "missing", 404, NOT_FOUND);
+    });
+
+    it.each(["active", "disabled"])("refuses an %s account", async (status) => {
+      const t = adminTok();
+      await create(t);
+      await patch(t, { status });
+      await expectRefusal(t, "spare-1", 409, NOT_ARCHIVED);
+    });
+
+    it("answers not archived before the environment and stored-key refusals", async () => {
+      const t = adminTok();
+      const id = "adopted-env-anthropic-api-key";
+      await create(t, { profileId: id });
+      insertSecret(`model-account:${id}`);
+      await expectRefusal(t, id, 409, NOT_ARCHIVED);
+    });
+
+    it("refuses an adopted account, also when it holds a stored key", async () => {
+      const t = adminTok();
+      const id = "adopted-env-anthropic-api-key";
+      await create(t, { profileId: id });
+      await archive(t, id);
+      insertSecret(`model-account:${id}`);
+      await expectRefusal(t, id, 409, FROM_ENVIRONMENT);
+    });
+
+    it("refuses a stored key, and deletes the account after the key was removed", async () => {
+      const t = adminTok();
+      await create(t);
+      expect((await call(`${url("spare-1")}/credential`, "PUT", t, { apiKey: KEY })).status).toBe(200);
+      await archive(t);
+      await expectRefusal(t, "spare-1", 409, STORED_KEY);
+      expect((await call(`${url("spare-1")}/credential`, "DELETE", t)).status).toBe(200);
+      expect((await call(url("spare-1"), "DELETE", t)).status).toBe(200);
+      expect(rows()).toEqual([0, 0]);
+    });
+
+    it("refuses a key that was detached with credentialRef null", async () => {
+      const t = adminTok();
+      await create(t, { credentialRef: REF });
+      insertSecret(REF);
+      await patch(t, { credentialRef: null, status: "archived" });
+      await expectRefusal(t, "spare-1", 409, STORED_KEY);
+    });
+
+    it.each([REF, "model-account:spare-1"])("refuses a key binding with no secret at %s", async (ref) => {
+      const t = adminTok();
+      await create(t, ref === REF ? { credentialRef: REF } : {});
+      await archive(t);
+      insertBinding(ref);
+      await expectRefusal(t, "spare-1", 409, STORED_KEY);
+    });
+
+    it("refuses a secret at the fallback reference that no revision names", async () => {
+      const t = adminTok();
+      await create(t);
+      await archive(t);
+      insertSecret("model-account:spare-1");
+      await expectRefusal(t, "spare-1", 409, STORED_KEY);
+    });
+
+    it("finds a key that only an older revision names when revision numbers have a gap", async () => {
+      const t = adminTok();
+      await create(t);
+      const save = (revision: number, status: "active" | "archived", credentialRef?: string) =>
+        modules.agentConfigStore.saveAccountProfileRevision({
+          profileId: "spare-1", identity: "Spare", revision, agent: "codex", provider: "openai",
+          authMode: "openai-api-key", status, metadata: credentialRef ? { credentialRef } : {},
+        });
+      save(5, "active", REF);
+      save(9, "archived");
+      insertSecret(REF);
+      await expectRefusal(t, "spare-1", 409, STORED_KEY);
+    });
+
+    it("refuses a used account, and names a stored key first", async () => {
+      const t = await seed();
+      await archive(t, "oai-1");
+      await expectRefusal(t, "oai-1", 409, USED);
+      insertSecret("model-account:oai-1");
+      await expectRefusal(t, "oai-1", 409, STORED_KEY);
+    });
+
+    it("refuses a non-admin with every page granted and changes nothing", async () => {
+      const t = adminTok();
+      await create(t);
+      await archive(t);
+      accessGrants.savePageGrants(Object.keys(accessGrants.PAGE_ROUTES), "ada@eudoxus.ai");
+      const before = rows();
+      expect((await call(url("spare-1"), "DELETE", userTok())).status).toBe(403);
+      expect(rows()).toEqual(before);
     });
   });
 });
