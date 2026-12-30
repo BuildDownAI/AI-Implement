@@ -727,6 +727,53 @@ describe("the real server route", () => {
     expect((dedup.getDb().prepare("SELECT COUNT(*) AS n FROM access_entries").get() as { n: number }).n).toBe(0);
   });
 
+  it("refuses set_user_page_grants for a link session, direct and wrapped, server-side", async () => {
+    const { base, link, dedup } = await serve(
+      { enabled: "true" },
+      {
+        // The wrapped path checks the inner name against the discovered catalogue first.
+        "GET /services/orchestratorTools": {
+          json: {
+            handlers: [
+              {
+                name: "set_user_page_grants",
+                documentation: "set_user_page_grants.",
+                metadata: { "mcp.type": "tool", "mcp.role": "admin", "mcp.operation": "write" },
+                input_json_schema: { properties: { args: { type: "object", properties: {} } } },
+              },
+            ],
+          },
+        },
+      },
+    );
+    const { initAccessPageGrantsTable } = await import("../access-page-grants.js");
+    initAccessPageGrantsTable();
+    const answer = await mint(link);
+    const redeemed = await request(`${base}/api/auth/link/${codeOf(answer.link)}`, { redirect: "manual" });
+    const cookie = (redeemed.headers.get("set-cookie") ?? "").split(";")[0];
+
+    const change = { grant: ["issues"], revoke: [] };
+    const refusal = { error: "A sign-in-link session cannot edit grants" };
+
+    const direct = await request(`${base}/api/tools/set_user_page_grants`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ args: change }),
+    });
+    expect(direct.status).toBe(403);
+    expect(await direct.json()).toEqual(refusal);
+
+    const wrapped = await request(`${base}/api/tools/call_orchestrator_tool`, {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json" },
+      body: JSON.stringify({ args: { name: "set_user_page_grants", arguments: change } }),
+    });
+    expect(wrapped.status).toBe(403);
+    expect(await wrapped.json()).toEqual(refusal);
+
+    expect((dedup.getDb().prepare("SELECT COUNT(*) AS n FROM access_page_grants").get() as { n: number }).n).toBe(0);
+  });
+
   it("keeps an ordinary SSO session editable on the Access page", async () => {
     const { base, session } = await serve({ enabled: "false" });
     const token = session.createSession(ADMIN);

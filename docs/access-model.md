@@ -108,9 +108,11 @@ A person who signs in through the `builddown` provider is admitted on the `build
 
 ## Page grants
 
-What a `user` may open beyond `/mcp`. Stored one row per page in `access_page_grants`, edited from the **User page access** control on `/admin#access`, and **empty until someone grants something**.
+What a `user` may open beyond `/mcp`. Stored one row per page in `access_page_grants`, edited from the **User page access** control on `/admin#access` or with the `set_user_page_grants` tool, and **empty until someone grants something**.
 
 **Grants are global, not per-person.** One set applies to every `user` on the orchestrator. Per-user grants are unbuilt; the table is keyed on the page alone.
+
+**An admin can also change grants from an agent session** with `set_user_page_grants` (`docs/mcp-server.md`). Only a human admin with an email, provider and subject can use it: a `user` or machine caller is refused by the tool wrapper, and a `system` caller, an access-code session or an incomplete identity is refused with `page-grants-human-admin-required`, because a change to what non-admins see must name a person. The arguments are a change (`grant` and `revoke`), not the full set, so a call needs no read first and cannot drop a page it does not name. A key that is not in `PAGE_ROUTES` is refused, so the tool cannot revoke a stored row for a page that is no longer grantable. A sign-in-link session gets **403** (`A sign-in-link session cannot edit grants`), for the direct call and one wrapped in `call_orchestrator_tool`.
 
 **Grantability is a property of the page, and lives only on the server.** `PAGE_ROUTES` in `src/access-page-grants.ts` maps each grantable page to the exact API paths it may read, and is the single definition of what can be granted — a page is grantable *because* someone declared what it reads. Two consequences follow without anyone maintaining a second list: a page added to the sidebar is ungrantable until it appears there, and an endpoint added later is Admin-only until it is listed.
 
@@ -253,7 +255,7 @@ With the switch on, an allowlisted `admin` on `/mcp` calls `create_admin_sign_in
 
 `GET /api/auth/link/<code>` redeems it. The row is deleted in the same statement that reads it, so a code works once; unknown, spent, expired and refused links all answer the same **404**, with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The stored identity is re-checked against the allowlist **at redemption**, and the link is refused unless it is still `admin` at that moment — a role is never carried with the code. If the allowlist cannot be read at that moment, the link is refused (and spent) rather than admitting from the last cached list; SSO and access-code sessions keep their existing behavior. A good code mints an ordinary 24-hour session (`createSession`) and redirects to `/admin`; the per-request re-check in `authenticateAdminRequest` applies as usual.
 
-A link session is **read-only on the Access page**, enforced by the server: it cannot save the allowlist (including through the `add_access_entry` tool, direct or wrapped), clear bindings, or read or write page grants. It is marked on its `admin_sessions` row (`sign_in_link`), so SSO and access-code sessions keep their existing behavior. `GET /api/session-identity` reports `authMethod: "sign-in-link"`, and `GET /api/access` reports `canEdit: false`.
+A link session is **read-only on the Access page**, enforced by the server: it cannot save the allowlist (including through the `add_access_entry` tool, direct or wrapped), clear bindings, or read or write page grants (the `set_user_page_grants` tool is refused too, direct or wrapped). It is marked on its `admin_sessions` row (`sign_in_link`), so SSO and access-code sessions keep their existing behavior. `GET /api/session-identity` reports `authMethod: "sign-in-link"`, and `GET /api/access` reports `canEdit: false`.
 
 One audit line is written when a link is created (the tool wrapper's write line) and one when it is redeemed, naming the email, provider and subject. No line contains the code or the link.
 

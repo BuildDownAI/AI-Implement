@@ -79,6 +79,7 @@ function adminToolArgs(name: string, fallback: Record<string, unknown>): Record<
     // Strict empty args: the shared permissive fields would be an ingress 400, not a role refusal.
     case "create_admin_sign_in_link": return {};
     case "add_access_entry": return { email: "grant-test@example.com", role: "user" };
+    case "set_user_page_grants": return { grant: [], revoke: [] };
     default: return fallback;
   }
 }

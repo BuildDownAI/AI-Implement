@@ -33,6 +33,7 @@ import * as restate from "@restatedev/restate-sdk";
 import { serde } from "@restatedev/restate-sdk-zod";
 import { z } from "zod";
 import { addAccessAddress, setBuilddownAccess, type AccessRole } from "../access-entries.js";
+import { listGrantedPages, PAGE_ROUTES, savePageGrants } from "../access-page-grants.js";
 import { effectiveAccessCode } from "../admin-session.js";
 import { getRunnerMode, resolveExecutionPath, getFlyProcessLevelSecrets, getKgMaterializeDirect, getKgExecutionMode, resolveKgBackend } from "../runner-mode.js";
 import { getMappings, mappingRowExists, resolveReviewProcessId, type RepoMapping } from "../config.js";
@@ -3173,6 +3174,53 @@ export const addAccessEntryTool = tool(
   },
 );
 
+export const SET_USER_PAGE_GRANTS_DESCRIPTION =
+  "Grant and revoke admin pages for every `user` of this orchestrator. Admin role, human caller only. The grant set is one set for all users, not one for each person. The arguments are a change, not the full set: `grant` adds page keys, `revoke` removes them, and a page named in neither stays as it is. Send both arrays; an empty one changes nothing. Answers `{ granted, grantable }` (the granted pages after the change, and every page key that can be granted), also in structuredContent. Refusals: `not grantable: <keys>` (a key that is not a grantable page), `page-grants-conflict` (a key in both arrays), and `page-grants-human-admin-required` (a non-human or non-admin caller, or an identity with no email, provider or subject).";
+
+export const SetUserPageGrantsArgsSchema = z
+  .object({
+    grant: z.array(z.string().min(1).max(64)).max(50).default([]),
+    revoke: z.array(z.string().min(1).max(64)).max(50).default([]),
+  })
+  .strict();
+
+export const setUserPageGrantsTool = tool(
+  {
+    description: SET_USER_PAGE_GRANTS_DESCRIPTION,
+    input: SetUserPageGrantsArgsSchema,
+    role: "admin",
+    operation: "write",
+    auditDetail: (input) =>
+      `grant=${input.args.grant.map(auditIdentity).join(",")} revoke=${input.args.revoke.map(auditIdentity).join(",")}`,
+  },
+  async (ctx, input): Promise<ToolResponse> => {
+    // A change to what non-admins see must name a person; role alone does not (a system caller is admin).
+    const { kind, email, sub, provider, role } = input.caller;
+    if (kind !== "human" || role !== "admin" || !email || !sub || !provider) {
+      return toolError("page-grants-human-admin-required");
+    }
+    // Synchronous, so no other save lands between the read and the save.
+    const result = await ctx.run(
+      "save page grants",
+      () => {
+        const { grant, revoke } = input.args;
+        // `hasOwn`, not `in`: a stored `constructor` would break the route check for every non-admin.
+        const unknown = [...new Set([...grant, ...revoke])].filter((key) => !Object.hasOwn(PAGE_ROUTES, key));
+        if (unknown.length > 0) return { ok: false as const, error: `not grantable: ${unknown.join(", ")}` };
+        if (grant.some((key) => revoke.includes(key))) return { ok: false as const, error: "page-grants-conflict" };
+        if (grant.length > 0 || revoke.length > 0) {
+          const kept = listGrantedPages().filter((page) => !revoke.includes(page));
+          savePageGrants([...new Set([...kept, ...grant])], email);
+        }
+        return { ok: true as const, answer: { granted: listGrantedPages(), grantable: Object.keys(PAGE_ROUTES) } };
+      },
+      { maxRetryAttempts: 1 },
+    );
+    if (!result.ok) return toolError(result.error);
+    return { structuredContent: result.answer, content: [{ type: "text", text: JSON.stringify(result.answer) }] };
+  },
+);
+
 export const orchestratorTools = restate.service({
   name: "orchestratorTools",
   handlers: {
@@ -3246,5 +3294,6 @@ export const orchestratorTools = restate.service({
     list_parked_issues: listParkedIssuesTool,
     create_admin_sign_in_link: createAdminSignInLinkTool,
     add_access_entry: addAccessEntryTool,
+    set_user_page_grants: setUserPageGrantsTool,
   },
 });
