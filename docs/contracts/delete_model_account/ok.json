@@ -1,0 +1,20 @@
+{
+  "request": {
+    "args": {
+      "profileId": "delete-ok"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"profileId\":\"delete-ok\",\"deleted\":true}"
+      }
+    ],
+    "structuredContent": {
+      "profileId": "delete-ok",
+      "deleted": true
+    }
+  }
+}

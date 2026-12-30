@@ -33,7 +33,7 @@ The admin-only route may accept `identity`, `agent`, `provider`, `authMode`, `cr
 
 ## Delete an account
 
-An admin can remove an account that was created by mistake: press **Delete** on its archived row on Models & providers and confirm, or send `DELETE /api/model-accounts/:id`. Only an archived account that was never used and holds no stored key or key binding is deleted. There is no force option and no undo. One transaction removes the account, its revisions and its pairing codes. The delete removes no stored key and signs no ChatGPT plan out. It answers 200 `{ profileId, deleted: true }` and logs `[admin] model-account delete actor=<actor> profile=<profileId>`.
+An admin can remove an account that was created by mistake: press **Delete** on its archived row on Models & providers and confirm, send `DELETE /api/model-accounts/:id`, or call the tool `delete_model_account` ([mcp-server.md](mcp-server.md)), which does the same delete. Only an archived account that was never used and holds no stored key or key binding is deleted. There is no force option and no undo. One transaction removes the account, its revisions and its pairing codes. The delete removes no stored key and signs no ChatGPT plan out. It answers 200 `{ profileId, deleted: true }` and logs `[admin] model-account delete actor=<actor> profile=<profileId>`.
 
 The first of these five refusals that applies is the answer:
 
