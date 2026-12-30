@@ -475,7 +475,8 @@ export const modelsAndProvidersScript = `(function () {
         : '<span class="badge ' + (a.profileStatus === 'active' ? 'success' : 'neutral') + '">' + window.esc(a.profileStatus || 'unknown') + '</span>';
       html += '<tr>' +
         '<td>' + nameCell + '<div class="mono text-tertiary" style="font-size:11px">' + window.esc(a.profileId) + '</div>' +
-          (mpCanEdit() ? '<div>' + (draft ? action('save-profile', 'Save') + action('cancel-profile', 'Cancel') : action('edit-profile', 'Edit')) + '</div>' : '') + '</td>' +
+          (mpCanEdit() ? '<div>' + (draft ? action('save-profile', 'Save') + action('cancel-profile', 'Cancel') : action('edit-profile', 'Edit')) +
+            (a.profileStatus === 'archived' ? action('delete-profile', 'Delete') : '') + '</div>' : '') + '</td>' +
         '<td>' + window.esc(a.agent) + '</td>' +
         '<td>' + window.esc(a.provider) + '</td>' +
         '<td>' + window.esc(mpAuthLabel(a.authMode)) + '</td>' +
@@ -596,6 +597,26 @@ export const modelsAndProvidersScript = `(function () {
     await loadStageConfig(false);
   }
 
+  async function mpDeleteProfile(profileId) {
+    if (!window.confirm('Delete the account ' + profileId + '? This cannot be undone.')) return;
+    mpAccountError('');
+    let refusal = '';
+    try {
+      const res = await window.api('/api/model-accounts/' + encodeURIComponent(profileId), { method: 'DELETE' });
+      if (res.ok) {
+        mpAccountEdits.delete(profileId);
+        if (mpPairing && mpPairing.profileId === profileId) { mpPairing = null; mpRenderPairing(); }
+      } else {
+        refusal = await mpErrorText(res, 'Failed to delete the account');
+      }
+    } catch (err) {
+      refusal = 'Failed to delete the account';
+    }
+    await loadStageConfig(false);
+    // The reload hides the error element, so the refusal is shown after it.
+    if (refusal) mpAccountError(refusal);
+  }
+
   async function mpImportCredential() {
     if (!mpCanEdit()) return;
     mpAccountError('');
@@ -706,6 +727,7 @@ export const modelsAndProvidersScript = `(function () {
       }
       if (act === 'cancel-profile') { mpAccountEdits.delete(profileId); mpAccountError(''); mpRenderAccounts(); return; }
       if (act === 'save-profile') { await mpSaveProfile(profileId); return; }
+      if (act === 'delete-profile') { await mpDeleteProfile(profileId); return; }
       if (act === 'pair') { await mpPairingMint(profileId); return; }
       if (act === 'remove-key') { await mpCredentialCall(profileId, 'DELETE'); return; }
       if (act !== 'set-key') return;

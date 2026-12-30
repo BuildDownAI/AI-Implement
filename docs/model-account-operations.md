@@ -24,12 +24,36 @@ The ID is the profile's key and never changes. A caller of the route itself send
 
 ## Edit an account profile
 
-The table reads Name, Agent, Provider, Authentication, Status, Readiness and API key, with the immutable profile ID below the Name. For an admin, **Edit** changes the Name and status (`active`, `disabled` or `archived`); **Save** sends only changed `identity` and `status` fields to `PATCH /api/model-accounts/:id`, and **Cancel** discards the edit. Non-admins have no Edit action or add form. The tool `update_model_account` makes the same change to the name and status ([mcp-server.md](mcp-server.md)). Name, Status, Save and Cancel are disabled while saving; a failed save keeps the draft available to retry. Stage edits, profile drafts and unsubmitted keys survive account refreshes, as do focus on profile editing controls and the Name selection.
+The table reads Name, Agent, Provider, Authentication, Status, Readiness and API key, with the immutable profile ID below the Name. For an admin, **Edit** changes the Name and status (`active`, `disabled` or `archived`); **Save** sends only changed `identity` and `status` fields to `PATCH /api/model-accounts/:id`, and **Cancel** discards the edit. An archived row also has **Delete** ([Delete an account](#delete-an-account)). Non-admins have no Edit or Delete action and no add form. The tool `update_model_account` makes the same change to the name and status ([mcp-server.md](mcp-server.md)). Name, Status, Save and Cancel are disabled while saving; a failed save keeps the draft available to retry. Stage edits, profile drafts and unsubmitted keys survive account refreshes, as do focus on profile editing controls and the Name selection.
 
 The admin-only route may accept `identity`, `agent`, `provider`, `authMode`, `credentialRef` and `status`; any other key is a 400. It copies the current head, applies the body, and saves a new revision (`patchModelAccountAction`, `src/admin.ts`). The credential reference is kept unless the body sets `credentialRef` to `null`. A body that sets the reference of an [adopted OpenRouter account](#adopt-the-openrouter-key) on any other account answers 409, on create as on edit. The profile ID is the path and cannot change: stage defaults, credential references and run attribution store it. The same validation as create applies (`validateProfileInput`, `src/agent-config-store.ts`).
 
 - **Readiness.** Credential readiness comes from the profile's own credential status (`accountStatus`, `src/admin.ts`), whether or not any project uses it. Every active profile is usable by every project; disable or archive a profile to stop its use.
 - **Every stage needs a profile.** A configured project needs a usable profile for each of planning, implementation and review (`STAGE_NAMES` loop in `resolveStageAgentConfig`, `src/agent-config.ts`). A stage with an unknown, disabled or archived profile, or one whose agent or provider does not match the stage, throws. A project that wants Codex only for review must still give planning and implementation a profile.
+
+## Delete an account
+
+An admin can remove an account that was created by mistake: press **Delete** on its archived row on Models & providers and confirm, or send `DELETE /api/model-accounts/:id`. Only an archived account that was never used and holds no stored key or key binding is deleted. There is no force option and no undo. One transaction removes the account, its revisions and its pairing codes. The delete removes no stored key and signs no ChatGPT plan out. It answers 200 `{ profileId, deleted: true }` and logs `[admin] model-account delete actor=<actor> profile=<profileId>`.
+
+The first of these five refusals that applies is the answer:
+
+| Answer | When |
+|---|---|
+| 404 `account profile not found` | No account has this ID |
+| 409 `only an archived account can be deleted` | The account is `active` or `disabled` |
+| 409 `this account is created from the environment and cannot be deleted` | The ID starts with `adopted-env-`. The account would be created again from the environment, so keep it `disabled` or `archived` |
+| 409 `remove the stored key first` | A stored key or a key binding exists for `model-account:<profileId>` or for the `credentialRef` of any revision, also one that was detached with `"credentialRef": null` |
+| 409 `the account was used and cannot be deleted; keep it archived` | A model account reservation, ChatGPT plan record (also after sign-out), credential grant, invocation attribution, stored stage setting (any revision, orchestrator or project) or run configuration snapshot names the account |
+
+Stage settings and snapshots are searched as text for the quoted ID. An account whose ID equals another word in that JSON, such as `codex`, `claude` or `openai`, can be refused although nothing uses it.
+
+To clear a stored key before the delete:
+
+- For a key at the account's current reference, or at `model-account:<profileId>` after a detach, press **Remove key**. When the account has no `credentialRef` and another account uses `model-account:<profileId>`, this answers success and removes nothing.
+- For a key at another detached reference, check that no other account uses it, set it again with `PATCH` `{ "credentialRef": "<reference>" }`, then press **Remove key**.
+- For a Bedrock key, which **Remove key** does not handle, use `secret-delete` ([API credentials](#api-credentials)).
+
+A key that another account still needs stays, and so does the account. The same applies to an account that ever pointed at the key reference of an [adopted OpenRouter account](#adopt-the-openrouter-key), while that key is stored.
 
 ## ChatGPT plan accounts
 
@@ -241,11 +265,11 @@ when existing defaults reference it. Identifier or reference collisions fail wit
 changes. Adoption writes are atomic.
 
 Verify with authenticated `GET /api/agent-defaults`: `configured` is true, `mode`
-is `configured`, and all three stages name the adopted profile. New projects start configured when defaults are on; existing projects keep their mode. To roll back, revert the defaults and delete the
-profile on Models & providers; if its encrypted credential is no longer needed,
+is `configured`, and all three stages name the adopted profile. New projects start configured when defaults are on; existing projects keep their mode. To roll back, revert the defaults and disable or archive the
+profile on Models & providers (an adopted profile cannot be deleted, see [Delete an account](#delete-an-account)); if its encrypted credential is no longer needed,
 remove it with `secret-delete` while it remains unbound. If a later key save on
 Models & providers established a binding, remove the key there or with
-`DELETE /api/model-accounts/:id/credential` before deleting the profile. Rotating `RUNNER_TOKEN_SECRET` requires re-importing it
+`DELETE /api/model-accounts/:id/credential`. Rotating `RUNNER_TOKEN_SECRET` requires re-importing it
 with `secret-import`, the profile's credential editor, or
 `import_environment_credential` when the credential is still available in the
 orchestrator environment. The tool and `adopt-env` share the same import and
