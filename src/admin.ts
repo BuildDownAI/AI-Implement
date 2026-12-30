@@ -91,7 +91,7 @@ import { listParked, unpark } from "./dispatch-breaker.js";
 import { createSession, accessCodeMatches, authenticateAdminRequest, type AdminGate, type SessionIdentity } from "./admin-session.js";
 import { getEffectiveAllowlist, getEnvAllowlist, listAccessEntries, parseAccessEntries, saveAccessEntries, type AccessRole } from "./access-entries.js";
 import { listAccessChanges } from "./access-audit.js";
-import { listGrantedPages, PAGE_ROUTES, savePageGrants } from "./access-page-grants.js";
+import { listGrantedPages, pageGrantsSource, PAGE_ROUTES, savePageGrants } from "./access-page-grants.js";
 import type { SelfDeployClient, SelfDeployOptions, SelfDeployStatus } from "./restate/self-deploy.js";
 import { extractSource, parseKgSourceRepo } from "./deploy.js";
 import { getStardogValues, setStardogValues, validateStardogValues } from "./kg-graph-source.js";
@@ -103,7 +103,7 @@ import { getDeployStartedAt, isDeployHeld } from "./deploy-hold.js";
 import { getInFlightWork } from "./in-flight-work.js";
 import { notifyText } from "./notify.js";
 import { getLastSweepAt, REAPER_RULES } from "./reaper.js";
-import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, listParkedIssues } from "./log.js";
+import { listLog, getInFlightJobs, getInFlightIssueIds, updateJobStatus, getJobById, markJobNotified, getJobByMachineId, getPulls, listParkedIssues, type Job } from "./log.js";
 import { getStepsByJobId } from "./step-log.js";
 import { destroyMachineRecorded } from "./backend-run.js";
 import { classifyFlySecretNames, listMachines, listAppSecrets, setAppSecrets, unsetAppSecret, fetchMachineLogs } from "./fly-machines.js";
@@ -868,6 +868,23 @@ function authorizeApiRequest(
   return gate;
 }
 
+/**
+ * One `GET /api/log` row as the route answers it. `machineNonce` is omitted for every caller,
+ * the admin included: while a Fly or local Docker job is in flight it is a live credential that
+ * `POST /api/token` trades for a repository installation token, and that route has no admin check.
+ * The attribution cost is a dollar value, so it is null unless the caller is an admin or the set
+ * in force grants `reports`. A new object each time — `listLog`'s rows are shared with launch and
+ * recovery, which read `machineNonce`.
+ */
+function logRowForAnswer(job: Job, maySeeCost: boolean): Record<string, unknown> {
+  const row: Record<string, unknown> = { ...job };
+  delete row.machineNonce;
+  if (!maySeeCost && job.attribution?.usage) {
+    row.attribution = { ...job.attribution, usage: { ...job.attribution.usage, costUsd: null } };
+  }
+  return row;
+}
+
 export function handleAdminRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -1264,7 +1281,11 @@ export function handleAdminRequest(
       // Invalid (non-numeric) values are ignored rather than rejected.
       const since = sinceRaw && Number.isFinite(Number(sinceRaw)) ? Number(sinceRaw) : undefined;
       const until = untilRaw && Number.isFinite(Number(untilRaw)) ? Number(untilRaw) : undefined;
-      json(res, 200, listLog({ since, until }));
+      // Pipelines is in the default grant set, so this route reaches every `user`. The answer is
+      // rebuilt per row: no machine nonce for anyone, and no cost without `reports` (see
+      // logRowForAnswer). `gate.role` is the session's own resolved role.
+      const maySeeCost = gate.role === "admin" || listGrantedPages().includes("reports");
+      json(res, 200, listLog({ since, until }).map((job) => logRowForAnswer(job, maySeeCost)));
       return true;
     }
 
@@ -3757,7 +3778,7 @@ function handleGetAccessGrants(res: http.ServerResponse, identity: SessionIdenti
   }
   // Grantable comes from the route table rather than the navigation one: a page is grantable
   // precisely because someone declared what it may read.
-  json(res, 200, { granted: listGrantedPages(), grantable: Object.keys(PAGE_ROUTES) });
+  json(res, 200, { granted: listGrantedPages(), grantable: Object.keys(PAGE_ROUTES), source: pageGrantsSource() });
 }
 
 async function handlePostAccessGrants(

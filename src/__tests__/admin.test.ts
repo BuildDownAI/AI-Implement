@@ -512,7 +512,7 @@ describe("admin session-identity endpoint", () => {
       provider: null,
       authMethod: "access-code",
       role: "admin",
-      grantedPages: [],
+      grantedPages: accessGrants.DEFAULT_GRANTED_PAGES,
     });
   });
 
@@ -532,7 +532,7 @@ describe("admin session-identity endpoint", () => {
       authMethod: "sso",
       // ada is an admin via OAUTH_ALLOWED_EMAILS; grantedPages is what users may see, not what she can.
       role: "admin",
-      grantedPages: [],
+      grantedPages: accessGrants.DEFAULT_GRANTED_PAGES,
     });
   });
 
@@ -6454,9 +6454,10 @@ describe("per-page grants", () => {
   }
 
   describe("enforcement at the gate", () => {
-    it("refuses a user every page while nothing is granted", async () => {
-      const res = await request("/api/dedup", "GET", "secret", undefined, userSession());
-      expect(res.statusCode).toBe(403);
+    it("admits a user to the default pages while nothing is granted, and still refuses a page outside them", async () => {
+      const token = userSession();
+      expect((await request("/api/dedup", "GET", "secret", undefined, token)).statusCode).toBe(200);
+      expect((await request("/api/setup-checks", "GET", "secret", undefined, token)).statusCode).toBe(403);
     });
 
     it("admits a user to a granted page's own path", async () => {
@@ -6524,6 +6525,64 @@ describe("per-page grants", () => {
     });
   });
 
+  // The Pipelines page is in the default grant set, so GET /api/log reaches every `user`.
+  // Two fields leave the answer: the runner nonce for every caller, and the cost without Reports.
+  describe("the log route's answer", () => {
+    const COST = 1.25;
+    const NONCE = "nonce-live-runner-credential";
+
+    /** Appends a job with a machine nonce and an attribution row that carries a cost. */
+    function seedJobWithCostAndNonce(issueId: string): void {
+      const dispatchId = `disp-${issueId}`;
+      log.appendLog({ issueId, issueIdentifier: issueId, repo: "org/repo", dispatchId, machineNonce: NONCE });
+      dedup.getDb().prepare(
+        `INSERT INTO model_invocation_attribution
+           (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, snapshot_id, status, started_at, usage_json)
+         VALUES (?, ?, 'implementation', 'profile-1', 1, 'claude', 'anthropic', 'claude-sonnet-4', 'anthropic-api-key', 'snap-1', 'succeeded', ?, ?)`,
+      ).run(`inv-${issueId}`, dispatchId, Date.now(), JSON.stringify({
+        availability: "complete", tokensIn: 100, tokensOut: 20, costUsd: COST, costStatus: "reported", outcome: "success", limit: null,
+      }));
+    }
+
+    function costOf(body: string): number | null {
+      const rows = JSON.parse(body) as Array<{ attribution: { usage: { costUsd: number | null } } | null }>;
+      expect(rows).toHaveLength(1);
+      return rows[0].attribution!.usage.costUsd;
+    }
+
+    it("omits the machine nonce from every row, for a default user and for an admin", async () => {
+      seedJobWithCostAndNonce("LNR-NONCE");
+      for (const token of [userSession(), adminSsoSession()]) {
+        const res = await request("/api/log", "GET", "secret", undefined, token);
+        expect(res.statusCode).toBe(200);
+        const rows = JSON.parse(res.body) as Array<Record<string, unknown>>;
+        expect(rows).toHaveLength(1);
+        expect(rows[0].issueId).toBe("LNR-NONCE");
+        expect(rows[0]).not.toHaveProperty("machineNonce");
+        // Not merely renamed: the credential value never reaches the body.
+        expect(res.body).not.toContain(NONCE);
+      }
+      // The route answers with copies: the rows listLog returns still carry the nonce for
+      // launch and recovery, so narrowing the answer must not mutate them.
+      expect(log.listLog()[0].machineNonce).toBe(NONCE);
+    });
+
+    it("hides the cost from a default user, and sends it to an admin and to a user granted reports", async () => {
+      seedJobWithCostAndNonce("LNR-COST");
+
+      const userRes = await request("/api/log", "GET", "secret", undefined, userSession());
+      expect(userRes.statusCode).toBe(200);
+      expect(costOf(userRes.body)).toBeNull();
+
+      const adminRes = await request("/api/log", "GET", "secret", undefined, adminSsoSession());
+      expect(costOf(adminRes.body)).toBe(COST);
+
+      accessGrants.savePageGrants(["reports"], "ada@eudoxus.ai");
+      const reportsRes = await request("/api/log", "GET", "secret", undefined, userSession());
+      expect(costOf(reportsRes.body)).toBe(COST);
+    });
+  });
+
   describe("removed journal route", () => {
     it("answers 404 for an admin session", async () => {
       const res = await request("/api/restate/journal?id=inv_1", "GET", "secret", undefined, adminSsoSession());
@@ -6541,6 +6600,19 @@ describe("per-page grants", () => {
       // Grantability comes from the route table, so Access itself can never appear here.
       expect(body.grantable).toContain("issues");
       expect(body.grantable).not.toContain("access");
+    });
+
+    it("reports the default source before a save and the stored source after one", async () => {
+      const token = adminSsoSession();
+      const before = JSON.parse((await request("/api/access-grants", "GET", "secret", undefined, token)).body);
+      expect(before.source).toBe("default");
+      expect(before.granted).toEqual(accessGrants.DEFAULT_GRANTED_PAGES);
+      const saved = await request("/api/access-grants", "POST", "secret", { pages: [] }, token);
+      expect(saved.statusCode).toBe(200);
+      expect(JSON.parse(saved.body).source).toBe("stored");
+      const after = JSON.parse((await request("/api/access-grants", "GET", "secret", undefined, token)).body);
+      expect(after.source).toBe("stored");
+      expect(after.granted).toEqual([]);
     });
 
     it("lists no Journal page and still saves a grant while a stale journal row is stored", async () => {
@@ -6566,7 +6638,7 @@ describe("per-page grants", () => {
       const res = await request("/api/access-grants", "POST", "secret", { pages: ["issues", "settings"] }, adminSsoSession());
       expect(res.statusCode).toBe(400);
       expect(JSON.parse(res.body).error).toMatch(/not grantable: settings/);
-      expect(accessGrants.listGrantedPages()).toEqual([]);
+      expect(accessGrants.listPageGrants()).toEqual([]);
     });
 
     it("refuses a body that is not a list of page keys", async () => {

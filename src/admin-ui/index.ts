@@ -82,7 +82,7 @@ const body = `<body>
     <div class="login-box card">
       <div id="auth-error" class="error hidden"></div>
       <div id="no-admin-notice" class="warning hidden">
-        Nobody can administer this orchestrator. You can sign in, but every admin page will be unavailable.<br>
+        Nobody can administer this orchestrator. You can sign in and open the pages shared with users, but no one can change settings or open the admin-only pages.<br>
         Only a listed <strong>email address</strong> can be an admin &#x2014; a domain admits its members as users.
         Add one to <span class="mono">OAUTH_ALLOWED_EMAILS</span> and restart.
       </div>
