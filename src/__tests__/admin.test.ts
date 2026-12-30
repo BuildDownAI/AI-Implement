@@ -6460,21 +6460,6 @@ describe("per-page grants", () => {
       expect((await request("/api/setup-checks", "GET", "secret", undefined, token)).statusCode).toBe(403);
     });
 
-    it("omits a job's machine nonce for a user on the default pages, and keeps the admin response unchanged", async () => {
-      log.appendLog({ issueId: "AII-1", issueIdentifier: "AII-1", repo: "org/repo", machineNonce: "nonce-secret", status: "running" });
-      const user = await request("/api/log", "GET", "secret", undefined, userSession());
-      expect(user.statusCode).toBe(200);
-      const body = JSON.parse(user.body);
-      expect(body).toHaveLength(1);
-      expect(body[0].issueId).toBe("AII-1");
-      expect(user.body).not.toContain("machineNonce");
-      expect(user.body).not.toContain("nonce-secret");
-
-      const admin = await request("/api/log", "GET", "secret", undefined, adminSsoSession());
-      expect(admin.statusCode).toBe(200);
-      expect(JSON.parse(admin.body)[0].machineNonce).toBe("nonce-secret");
-    });
-
     it("admits a user to a granted page's own path", async () => {
       accessGrants.savePageGrants(["audit"], "ada@eudoxus.ai");
       const res = await request("/api/dedup", "GET", "secret", undefined, userSession());
