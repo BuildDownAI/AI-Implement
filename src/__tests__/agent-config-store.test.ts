@@ -163,6 +163,93 @@ describe("profiles", () => {
     expect(store.lookupCredentialReference("claude-main", 1)).toBe("vault/secret-ref-1");
   });
 
+  describe("deleteAccountProfile", () => {
+    const PROFILE_TABLES = ["model_account_profiles", "model_account_profile_revisions", "chatgpt_pairing_codes"];
+    const rowsOf = (profileId: string) => PROFILE_TABLES.map((table) =>
+      dedup.getDb().prepare(`SELECT * FROM ${table} WHERE profile_id = ? ORDER BY rowid`).all(profileId));
+    const run = (sql: string, ...params: unknown[]) => dedup.getDb().prepare(sql).run(...params);
+
+    function account(profileId: string, status: "active" | "disabled" | "archived" = "archived"): void {
+      store.saveAccountProfileRevision(claudeProfile({ profileId }));
+      store.saveAccountProfileRevision(claudeProfile({ profileId, revision: 2, status }));
+      run("INSERT INTO chatgpt_pairing_codes (code_hash, profile_id, expires_at, created_at) VALUES (?, ?, 1, 1)", `hash-${profileId}`, profileId);
+    }
+
+    const snapshot = (profileId: string) => run(
+      `INSERT INTO run_agent_config_snapshots
+         (snapshot_id, dispatch_id, project_key, resolved_config_json, source_map_json, config_revision_ids_json, created_at)
+       VALUES ('s1', 'd1', 'AII', ?, '{}', '[]', 1)`,
+      JSON.stringify({ stages: { review: { accountProfileId: profileId } } }),
+    );
+    const configRevision = (profileId: string) => run(
+      `INSERT INTO stage_agent_config_revisions
+         (config_revision_id, scope_kind, scope_key, version, revision, config_json, created_at)
+       VALUES ('c1', 'project', 'AII', 1, 1, ?, 1)`,
+      JSON.stringify({ stages: { review: { accountProfileId: profileId } } }),
+    );
+
+    it("deletes an archived account with its revisions and pairing codes and keeps other accounts", () => {
+      account("old-1");
+      account("old-10");
+      configRevision("old-10");
+      snapshot("old-10");
+      const other = JSON.stringify(rowsOf("old-10"));
+      expect(store.deleteAccountProfile("old-1")).toBe("deleted");
+      expect(rowsOf("old-1")).toEqual([[], [], []]);
+      expect(JSON.stringify(rowsOf("old-10"))).toBe(other);
+    });
+
+    it("answers not_found for an unknown id", () => {
+      expect(store.deleteAccountProfile("missing")).toBe("not_found");
+    });
+
+    it.each(["active", "disabled"] as const)("answers not_archived for an %s account", (status) => {
+      account("old-1", status);
+      const before = JSON.stringify(rowsOf("old-1"));
+      expect(store.deleteAccountProfile("old-1")).toBe("not_archived");
+      expect(JSON.stringify(rowsOf("old-1"))).toBe(before);
+    });
+
+    it.each([
+      ["model_profile_reservations", () => run(
+        "INSERT INTO model_profile_reservations (reservation_id, profile_id, dispatch_id, owner_generation, owner_kind, reserved_at) VALUES ('r1', 'old-1', 'd1', 1, 'run', 1)")],
+      ["model_session_generations", () => run(
+        "INSERT INTO model_session_generations (profile_id, owner_generation, checkpoint_sequence, encrypted_session_state, encryption_key_id, nonce, auth_tag, checkpointed_at) VALUES ('old-1', 1, 0, x'00', 'k', x'00', x'00', 1)")],
+      ["model_credential_grant_profiles", () => run(
+        "INSERT INTO model_credential_grant_profiles (grant_id, stage, profile_id, profile_revision) VALUES ('g1', 'review', 'old-1', 1)")],
+      ["model_invocation_attribution", () => run(
+        `INSERT INTO model_invocation_attribution (invocation_id, dispatch_id, stage, profile_id, profile_revision, agent, provider, model, auth_mode, status, started_at)
+         VALUES ('i1', 'd1', 'review', 'old-1', 1, 'claude', 'anthropic', 'm', 'anthropic-api-key', 'succeeded', 1)`)],
+      ["stage_agent_config_revisions", () => configRevision("old-1")],
+      ["run_agent_config_snapshots", () => snapshot("old-1")],
+    ])("answers in_use for a row in %s and deletes nothing", (_source, insert) => {
+      account("old-1");
+      insert();
+      const before = JSON.stringify(rowsOf("old-1"));
+      expect(store.deleteAccountProfile("old-1")).toBe("in_use");
+      expect(JSON.stringify(rowsOf("old-1"))).toBe(before);
+    });
+
+    it("answers in_use for an account that only an older config revision names", () => {
+      seed();
+      store.saveAccountProfileRevision(claudeProfile({ profileId: "claude-next" }));
+      const next = defaults();
+      next.stages!.planning = stage("claude-next", "claude", "anthropic");
+      next.stages!.review = stage("claude-next", "claude", "anthropic");
+      store.setOrchestratorDefaults(next);
+      store.retireAccountProfile("claude-main", "archived");
+      expect(store.deleteAccountProfile("claude-main")).toBe("in_use");
+    });
+
+    it("keeps every row when one of the deletes fails", () => {
+      account("old-1");
+      dedup.getDb().exec("CREATE TRIGGER block_delete BEFORE DELETE ON model_account_profiles BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+      const before = JSON.stringify(rowsOf("old-1"));
+      expect(() => store.deleteAccountProfile("old-1")).toThrow("blocked");
+      expect(JSON.stringify(rowsOf("old-1"))).toBe(before);
+    });
+  });
+
   it("credential resolver seam is replaceable", () => {
     store.setCredentialReferenceResolver({ lookup: (id, rev) => `fake/${id}/${rev}` });
     expect(store.lookupCredentialReference("a", 3)).toBe("fake/a/3");

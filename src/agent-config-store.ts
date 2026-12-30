@@ -333,6 +333,37 @@ export function retireAccountProfile(profileId: string, status: "disabled" | "ar
     .immediate();
 }
 
+export type DeleteAccountProfileResult = "deleted" | "not_found" | "not_archived" | "in_use";
+
+/** Removes an archived account that no row names. Stored keys and bindings are the caller's check. */
+export function deleteAccountProfile(profileId: string): DeleteAccountProfileResult {
+  const db = getDb();
+  return db
+    .transaction((): DeleteAccountProfileResult => {
+      const head = getHead(db, profileId);
+      if (!head) return "not_found";
+      if (head.status !== "archived") return "not_archived";
+      const quoted = `"${profileId}"`;
+      const used = db
+        .prepare(
+          `SELECT 1 WHERE
+             EXISTS (SELECT 1 FROM model_profile_reservations WHERE profile_id = @profileId)
+             OR EXISTS (SELECT 1 FROM model_session_generations WHERE profile_id = @profileId)
+             OR EXISTS (SELECT 1 FROM model_credential_grant_profiles WHERE profile_id = @profileId)
+             OR EXISTS (SELECT 1 FROM model_invocation_attribution WHERE profile_id = @profileId)
+             OR EXISTS (SELECT 1 FROM stage_agent_config_revisions WHERE instr(config_json, @quoted) > 0)
+             OR EXISTS (SELECT 1 FROM run_agent_config_snapshots WHERE instr(resolved_config_json, @quoted) > 0)`,
+        )
+        .get({ profileId, quoted });
+      if (used) return "in_use";
+      for (const table of ["chatgpt_pairing_codes", "model_account_profile_revisions", "model_account_profiles"]) {
+        db.prepare(`DELETE FROM ${table} WHERE profile_id = ?`).run(profileId);
+      }
+      return "deleted";
+    })
+    .immediate();
+}
+
 export function getAccountProfile(profileId: string): AccountProfileProjection | null {
   const db = getDb();
   const head = getHead(db, profileId);

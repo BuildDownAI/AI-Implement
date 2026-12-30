@@ -343,6 +343,98 @@ describe("account profile names and editing", () => {
     } finally { win.close(); }
   });
 
+  describe("deleting an account", () => {
+    const button = '[data-act="delete-profile"]';
+
+    async function archived(admin = true) {
+      const page = await setup(admin);
+      page.account.profileStatus = "archived";
+      await page.win.loadModelsAndProviders();
+      return page;
+    }
+
+    it.each(["active", "disabled"])("shows no Delete button on an %s row, also with an unsaved archived status", async (status) => {
+      const { win, account, click, change } = await setup();
+      try {
+        account.profileStatus = status;
+        await win.loadModelsAndProviders();
+        expect(win.document.querySelector(button)).toBeNull();
+        click("edit-profile");
+        change("[data-edit-status]", "archived");
+        await win.loadModelsAndProviders();
+        expect(win.document.querySelector(button)).toBeNull();
+      } finally { win.close(); }
+    });
+
+    it("shows the button on an archived row for an admin only", async () => {
+      const admin = await archived();
+      const reader = await archived(false);
+      try {
+        expect(admin.win.document.querySelector(button)?.textContent).toBe("Delete");
+        expect(reader.win.document.querySelector(button)).toBeNull();
+      } finally { admin.win.close(); reader.win.close(); }
+    });
+
+    it("sends nothing when the confirmation is refused", async () => {
+      const { win, account, api, click } = await archived();
+      try {
+        const confirm = vi.fn(() => false);
+        win.confirm = confirm;
+        const calls = api.mock.calls.length;
+        click("delete-profile");
+        expect(confirm).toHaveBeenCalledWith(`Delete the account ${account.profileId}? This cannot be undone.`);
+        expect(api.mock.calls).toHaveLength(calls);
+      } finally { win.close(); }
+    });
+
+    it("sends DELETE to the encoded id after a confirmation and drops the row", async () => {
+      const { win, account, api, click } = await archived();
+      try {
+        let deleted = false;
+        const original = api.getMockImplementation()!;
+        api.mockImplementation(async (path, options) => {
+          if (options?.method === "DELETE") deleted = true;
+          if (deleted && path === "/api/model-accounts") return { ok: true, status: 200, json: async () => ({ accounts: [] }) };
+          return original(path, options);
+        });
+        win.confirm = () => true;
+        click("delete-profile");
+        await vi.waitFor(() => expect(win.document.querySelectorAll("#mp-account-rows tr")).toHaveLength(0));
+        expect(api).toHaveBeenCalledWith(`/api/model-accounts/${encodeURIComponent(account.profileId)}`, { method: "DELETE" });
+        expect(win.document.getElementById("mp-account-error")!.classList.contains("hidden")).toBe(true);
+      } finally { win.close(); }
+    });
+
+    it.each([
+      ["refusal", "Failed to delete the account: remove the stored key first"],
+      ["network error", "Failed to delete the account"],
+    ])("still shows the %s after the table has loaded again", async (outcome, message) => {
+      const { win, api, click } = await archived();
+      try {
+        let reloaded = false;
+        let sent = false;
+        const original = api.getMockImplementation()!;
+        api.mockImplementation(async (path, options) => {
+          if (options?.method === "DELETE") {
+            sent = true;
+            if (outcome === "network error") throw new Error("Connection lost");
+            return { ok: false, status: 409, json: async () => ({ error: "remove the stored key first" }) };
+          }
+          if (sent && path === "/api/agent-defaults") reloaded = true;
+          return original(path, options);
+        });
+        win.confirm = () => true;
+        click("delete-profile");
+        await vi.waitFor(() => {
+          expect(reloaded).toBe(true);
+          const error = win.document.getElementById("mp-account-error")!;
+          expect(error.textContent).toBe(message);
+          expect(error.classList.contains("hidden")).toBe(false);
+        });
+      } finally { win.close(); }
+    });
+  });
+
   it("edits only changed fields, preserves drafts and stage edits, and cancels", async () => {
     const { win, api, account, click, change } = await setup();
     try {
