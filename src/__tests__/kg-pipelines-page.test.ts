@@ -417,7 +417,7 @@ describe("KG page — Stardog values", () => {
     (doc.getElementById("kg-stardog-endpoint") as HTMLInputElement).value = "https://new.stardog.run/kg";
     (doc.getElementById("kg-stardog-console") as HTMLInputElement).value = "https://new.stardog.run";
     (doc.getElementById("kg-stardog-import-host") as HTMLInputElement).value = "https://new-import.stardog.run";
-    for (const [id, value] of [["kg-namespace", "https://new.example/"], ["kg-graph-name", "new-graph"], ["kg-code-repo", "Org/repo"], ["kg-graph-label", "New label"]]) {
+    for (const [id, value] of [["kg-namespace", "https://new.example/"], ["kg-graph-name", "new-graph"], ["kg-graph-label", "New label"]]) {
       (doc.getElementById(id) as HTMLInputElement).value = " " + value + " ";
     }
     (doc.getElementById("kg-stardog-token") as HTMLInputElement).value = token;
@@ -430,7 +430,6 @@ describe("KG page — Stardog values", () => {
     expect(JSON.parse(settingsPost!.init!.body!)).toEqual({
       kg_namespace: "https://new.example/",
       kg_graph_name: "new-graph",
-      kg_code_repo: "Org/repo",
       kg_graph_label: "New label",
       kg_stardog_db: "new-db",
       kg_stardog_run_endpoint: "https://new.stardog.run/kg",
@@ -505,18 +504,19 @@ describe("KG page — Stardog values", () => {
 });
 
 
-it.each([false, true])("explains a first-load hold (blocked=%s)", async blocked => {
-  const held = { cause: "no-baseline", acceptBlocked: blocked, lostTeams: blocked ? [{ team: "X", servedIssues: -1 }] : [], partTable: [], decideBy: Date.now() + 60000 };
-  const { win, doc } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: blocked ? ["cancel"] : ["accept", "cancel"] } }));
+it("explains a first-load hold for a failed tracker team", async () => {
+  const held = { cause: "tracker-missing", acceptBlocked: true, lostTeams: [{ team: "X", servedIssues: -1 }], failedTeams: ["X"], partTable: [], decideBy: Date.now() + 60000 };
+  const { win, doc } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: ["cancel"] } }));
   win.setStatusBadge = () => {};
   await win.loadKgStatus();
   const text = doc.getElementById("kg-current-run")!.textContent;
   expect(text).not.toContain("a snapshot part shrank past the guard");
-  expect(text).toContain(blocked ? "Accept is blocked." : "Why: this is the first load into Stardog, so there is no earlier load to compare with. Check the part counts, then accept.");
+  expect(text).toContain("tracker data could not be read for X");
+  expect(text).toContain("Accept is blocked.");
 });
 
-it("explains a first-load hold blocked by a non-tracker source failure", async () => {
-  const held = { cause: "no-baseline", acceptBlocked: true, lostTeams: [], sources: [{ source: "docs", kind: "docs", status: "failed" }], partTable: [], decideBy: Date.now() + 60000 };
+it("explains a hold blocked by a non-tracker source failure", async () => {
+  const held = { cause: "source-failed", acceptBlocked: true, lostTeams: [], sources: [{ source: "docs", kind: "docs", status: "failed" }], partTable: [], decideBy: Date.now() + 60000 };
   const { win, doc } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: ["cancel"] } }));
   win.setStatusBadge = () => {};
   await win.loadKgStatus();
@@ -524,4 +524,52 @@ it("explains a first-load hold blocked by a non-tracker source failure", async (
   expect(text).toContain("Accept is blocked.");
   expect(text).not.toContain("then accept");
   expect(text).not.toContain("a snapshot part shrank past the guard");
+});
+
+it("explains a no-baseline hold", async () => {
+  expect(kgPipelinesScript).toContain("no-baseline");
+  const held = { cause: "no-baseline", acceptBlocked: false, lostTeams: [], partTable: [], decideBy: Date.now() + 60000 };
+  const { win, doc } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: ["accept", "cancel"] } }));
+  win.setStatusBadge = () => {};
+  await win.loadKgStatus();
+  const text = doc.getElementById("kg-current-run")!.textContent;
+  expect(text).toContain("the database already holds a graph");
+  expect(text).toContain("no earlier load to compare with");
+  expect(text).toContain("Check the part counts, then accept.");
+  expect(text).not.toContain("a snapshot part shrank past the guard");
+});
+
+it("names the failed source when it blocks Accept on a no-baseline hold", async () => {
+  const held = {
+    cause: "no-baseline",
+    acceptBlocked: true,
+    lostTeams: [],
+    sources: [{ source: "docs", kind: "docs", status: "failed" }],
+    partTable: [],
+    decideBy: Date.now() + 60000,
+  };
+  const { win, doc } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: ["cancel"] } }));
+  win.setStatusBadge = () => {};
+  await win.loadKgStatus();
+  const text = doc.getElementById("kg-current-run")!.textContent;
+  expect(text).toContain("docs failed");
+  expect(text).toContain("Accept is blocked.");
+  expect(text).not.toContain("then accept");
+  expect(text).not.toContain("a snapshot part shrank past the guard");
+});
+
+it("confirms a no-baseline accept as replacing the graph, not overriding a shrink guard", async () => {
+  const held = { cause: "no-baseline", acceptBlocked: false, lostTeams: [], partTable: [], decideBy: Date.now() + 60000 };
+  const { win } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: ["accept", "cancel"] } }));
+  win.setStatusBadge = () => {};
+  await win.loadKgStatus();
+  win.confirm = vi.fn(() => false);
+  await win.decideKgRefresh("accept");
+  expect(win.confirm).toHaveBeenCalledTimes(1);
+  const prompt = String(win.confirm.mock.calls[0][0]);
+  expect(prompt).toContain("replaces the graph already in the database");
+  expect(prompt).toContain("no earlier load to compare");
+  expect(prompt).toContain("Review the part counts first.");
+  expect(prompt).not.toContain("shrank");
+  expect(prompt).not.toContain("zero-shrink");
 });

@@ -2027,10 +2027,10 @@ describe("orchestratorTools (Restate)", () => {
 
   it("journals base settings without refresh dependencies and exposes them on the settings API", async () => {
     const env = environments.get("strict")!;
-    const input = { caller: SYSTEM, args: { codeRepo: "owner/base", graphLabel: "Base label" } };
+    const input = { caller: SYSTEM, args: { graphLabel: "Base label" } };
     const first = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "set_kg_base_settings", input, { "idempotency-key": "base-settings" });
-    expect(JSON.parse(first.content[0].text)).toMatchObject({ saved: true, codeRepo: "owner/base", graphLabel: "Base label" });
-    const second = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "set_kg_base_settings", { caller: SYSTEM, args: { codeRepo: null } }, { "idempotency-key": "base-settings" });
+    expect(JSON.parse(first.content[0].text)).toMatchObject({ saved: true, graphLabel: "Base label" });
+    const second = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "set_kg_base_settings", { caller: SYSTEM, args: { graphLabel: null } }, { "idempotency-key": "base-settings" });
     expect(second).toEqual(first);
     let status = 0;
     let body = "";
@@ -2038,7 +2038,7 @@ describe("orchestratorTools (Restate)", () => {
       { writeHead: (code: number) => { status = code; }, end: (data: string) => { body = data; } } as never,
       { adminAccessCode: "test" } as never, {} as never);
     expect(status).toBe(200);
-    expect(JSON.parse(body)).toMatchObject({ kg_code_repo: "owner/base", kg_graph_label: "Base label" });
+    expect(JSON.parse(body)).toMatchObject({ kg_graph_label: "Base label" });
     const cleared = await callService<ToolResponse>(env.baseUrl(), "orchestratorTools", "set_kg_base_settings", { caller: SYSTEM, args: { graphLabel: null } });
     const missing = JSON.parse(cleared.content[0].text).missing;
     expect(missing).not.toContain("kg_graph_label");

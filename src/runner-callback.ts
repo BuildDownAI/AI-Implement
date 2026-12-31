@@ -286,7 +286,7 @@ export interface HandleRunnerResultInput {
    * verify-only and hands the report here (AII-899). Absent → 503 so the runner retries.
    */
   kgRefreshClient?: KgRefreshIngressClient;
-  /** Boot-resolved runRepo (customer KG repo or base-mode code repo). Null/absent → 503. */
+  /** Boot-resolved run key (the customer KG repo in customer mode, or the fixed `kg-base` key in base mode). Null/absent → 503. */
   kgSourceRepo?: string | null;
   /**
    * Reports planning completion and usage to the workflow for a Restate-owned admission.

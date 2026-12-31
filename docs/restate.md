@@ -295,13 +295,13 @@ The run sits in the journal three times (the step's result, the state write and 
 
 `PipelineSchedule` (`src/restate/pipeline-schedule.ts`, AII-1431, [ADR 042](adr/042-a-pipeline-schedule-is-a-due-or-fired-state-checked-by-the-poll-loop.md)) is a Virtual Object, one per scheduled pipeline, that fires the pipeline once a day at a local time. Restate 1.7.10 has no native cron, and a delayed self-send brings back cancel-and-re-arm, so a schedule is a state: each day has one occurrence, and `lastFiredOccurrence` records whether it fired. The poll loop is the tick. KG refresh is the first consumer (AII-1432; `docs/issueless-runs.md` § Reserve and dispatch).
 
-State (one key, `state`): `enabled`, `time` (`HH:MM`), `zone` (IANA), `lastFiredOccurrence`, `lastStartedRunId`, `lastResult` (`started`, `refused`, or `replaced`). Empty state is "off": `get` answers `null`. There is no `seed` handler. The tools service is the only door to `set`: `set_pipeline_schedule` (admin) and `get_pipeline_schedule` (user, answers `{ pipeline, schedule, nextOccurrence }`; `schedule` is `null` when off). A 400 from the object comes back as a `{ status: 400, body: { error } }` answer. `PipelineSchedule` is bound only with the KG services, so when no KG composition is bound both tools return before any object call: `get` answers `schedule: null, available: false`, `set` answers `{ status: 501, body: { error: "kg-source-repo-not-configured" } }`.
+State (one key, `state`): `enabled`, `time` (`HH:MM`), `zone` (IANA), `lastFiredOccurrence`, `lastStartedRunId`, `lastResult` (`started`, `refused`, or `replaced`). Empty state is "off" for a pipeline with no `defaults`. For a pipeline with `defaults` (`{ time, zone }`), the first `check` stores an enabled schedule with `lastFiredOccurrence: null`, so the latest occurrence is due at once; a stored state, on or off, is never replaced by the defaults. `get` answers `null` while no state is stored. There is no `seed` handler. The tools service is the only door to `set`: `set_pipeline_schedule` (admin) and `get_pipeline_schedule` (user, answers `{ pipeline, schedule, nextOccurrence }`; `schedule` is `null` when no state is stored). A 400 from the object comes back as a `{ status: 400, body: { error } }` answer. `PipelineSchedule` is bound only with the KG services, so when no KG composition is bound both tools return before any object call: `get` answers `schedule: null, available: false`, `set` answers `{ status: 501, body: { error: "kg-source-repo-not-configured" } }`.
 
 | Handler | Kind | Does |
 |---|---|---|
 | `get` | shared | The state, or `null`; plus `nextOccurrence` when the schedule is on |
 | `set` | exclusive, `ingressPrivate` | Merges `{ enabled?, time?, zone? }`; a bad value or a key outside `deps.pipelines` is a 400 with state unchanged. Turning on, or changing `time` or `zone`, marks the latest past occurrence as fired, so a 03:00 schedule turned on at 14:00 does not fire at once |
-| `check` | exclusive | The only handler that calls the pipeline's `busy`, `replace`, or `fire`, and it records the answer in the same handler |
+| `check` | exclusive | With no state and a pipeline with `defaults`, stores the default schedule and goes on with it. The only handler that calls the pipeline's `busy`, `replace`, or `fire`, and it records the answer in the same handler |
 
 `check`, when the schedule is on and the latest occurrence differs from `lastFiredOccurrence` (due):
 
@@ -310,16 +310,16 @@ State (one key, `state`): `enabled`, `time` (`HH:MM`), `zone` (IANA), `lastFired
 | busy | no, or the pipeline has no `replace`, or that run was already replaced | | nothing; still due |
 | busy | yes, not yet replaced | | `replace(holder)` once; `lastResult = replaced`; still due |
 | free | | `started` | fired; `lastStartedRunId` set |
-| free | | `busy` | nothing; still due (the worker became busy between the read and the start) |
+| free | | `busy` | nothing; still due (the worker became busy between the read and the start, or the pipeline cannot start yet: KG refresh with no project) |
 | free | | `refused` | fired; not retried until the next occurrence |
 
-Off, empty, or not-due states call nothing, `busy` included.
+Off and not-due states call nothing, `busy` included, and so does an empty state of a pipeline with no `defaults`.
 
 `latestOccurrence(nowMs, time, zone)` is pure and uses `Intl.DateTimeFormat` only. A local time inside a spring-forward gap maps to the first instant after the gap; a time that occurs twice at fall-back maps to the first; several missed days give one occurrence, the latest.
 
 `checkPipelineSchedules(keys)` is the poll-loop caller: one POST per key to `PipelineSchedule/<key>/check`. It makes no call during a deploy hold (AII-1281) or unless the sidecar is `ready` and registration is `registered`, and a failed call logs one line and never throws.
 
-A pipeline joins by registering its `ScheduledPipeline` (`busy`, optional `replace`, `fire`) and calling `registerPipelineScheduleContract` (`src/__tests__/restate/pipeline-schedule-contract.ts`) from its `*.restate.test.ts`: 11 scenarios on both variants, no sleeping.
+A pipeline joins by registering its `ScheduledPipeline` (`busy`, optional `replace`, `fire`, optional `defaults`) and calling `registerPipelineScheduleContract` (`src/__tests__/restate/pipeline-schedule-contract.ts`) from its `*.restate.test.ts`: 11 scenarios on both variants, no sleeping.
 
 ## The tools service
 
@@ -506,7 +506,7 @@ The feature inventory, with which run kinds use each Restate feature, is [restat
 
 A run kind's services live in `src/restate/<kind>-workflow.ts` and `src/restate/<kind>-<resource>.ts`, built by factory functions that take one deps object, composed once in `src/restate/<kind>-production.ts`, and passed to `startRestateEndpoint` from `src/index.ts`. The pattern is `src/restate/kg-refresh-workflow.ts`, `src/restate/kg-repo.ts`, and `src/restate/kg-refresh-production.ts`.
 
-- **Two services.** A coordinator object per resource (`KgRepo`, keyed by the KG source repo) and a workflow per trigger (`KgRefresh`, keyed by a trigger id the object mints). The object's exclusive handler is the lock: it holds the in-flight marker and submits the workflow by one-way send; the workflow's terminal step sends `release`. A decision gate (AII-1489) is the one place a run ends while the lock stays: the gate run calls `KgRepo.hold`, which stores the held snapshot and arms a delayed `decide({ action: "timeout", triggerId })`, and `release` for the held trigger does not clear the marker while `held` is set; `KgRepo.decide` (exclusive) clears the hold and calls `submit` with a `resume` input, so the decision runs as a new `KgRefresh` run and the marker follows it. Nothing is suspended during a hold, so the drain does not wait for a person, and a refresh held on the old code cannot replay into the new gate (`docs/kg-architecture.md` § "Decision gate": ship only when `get_kg_status` stage is not `awaiting-decision`). `KgRepo` has no lease clock (AII-1297): `submit` stores the `KgRefresh.run` invocation id in the marker and sends the shared, ingress-private `watch`, which attaches to that invocation and sends `release` when it ends however it ends (done, failed, killed, cancelled). A paused run holds the lock until an operator cancels it in the Restate UI, the same rule as `PlanningRun`, and a suspended `watch` counts as a non-completed invocation in the deploy drain (that is a refresh still running; a held one has no `watch`, see § "Register the SDK endpoint without `force`"). `expire` clears only a legacy marker with no `invocationId`. Deploy and revert only with no refresh in flight, and only after a successful registration (AII-1281): the `watch` send happens inside the exclusive `trigger`. Shared admission (`dispatch_admissions`) is for run kinds that compete for team capacity with another owner; a run kind with one owner uses the object (ADR 032). A run kind that shares team capacity with Legacy runs needs no object: the reservation row is the in-flight marker and the workflow is the only code that releases it (`PlanningRun`, AII-1019).
+- **Two services.** A coordinator object per resource (`KgRepo`, keyed by the customer KG source repository in customer mode and by the fixed `kg-base` key in base mode) and a workflow per trigger (`KgRefresh`, keyed by a trigger id the object mints). The object's exclusive handler is the lock: it holds the in-flight marker and submits the workflow by one-way send; the workflow's terminal step sends `release`. A decision gate (AII-1489) is the one place a run ends while the lock stays: the gate run calls `KgRepo.hold`, which stores the held snapshot and arms a delayed `decide({ action: "timeout", triggerId })`, and `release` for the held trigger does not clear the marker while `held` is set; `KgRepo.decide` (exclusive) clears the hold and calls `submit` with a `resume` input, so the decision runs as a new `KgRefresh` run and the marker follows it. Nothing is suspended during a hold, so the drain does not wait for a person, and a refresh held on the old code cannot replay into the new gate (`docs/kg-architecture.md` § "Decision gate": ship only when `get_kg_status` stage is not `awaiting-decision`). `KgRepo` has no lease clock (AII-1297): `submit` stores the `KgRefresh.run` invocation id in the marker and sends the shared, ingress-private `watch`, which attaches to that invocation and sends `release` when it ends however it ends (done, failed, killed, cancelled). A paused run holds the lock until an operator cancels it in the Restate UI, the same rule as `PlanningRun`, and a suspended `watch` counts as a non-completed invocation in the deploy drain (that is a refresh still running; a held one has no `watch`, see § "Register the SDK endpoint without `force`"). `expire` clears only a legacy marker with no `invocationId`. Deploy and revert only with no refresh in flight, and only after a successful registration (AII-1281): the `watch` send happens inside the exclusive `trigger`. Shared admission (`dispatch_admissions`) is for run kinds that compete for team capacity with another owner; a run kind with one owner uses the object (ADR 032). A run kind that shares team capacity with Legacy runs needs no object: the reservation row is the in-flight marker and the workflow is the only code that releases it (`PlanningRun`, AII-1019).
 - **One door.** The run kind's trigger is one tool handler on `orchestratorTools`. It runs the synchronous checks inside `ctx.run` and calls the object with `ctx.objectClient`. The REST route calls the same handler through `callToolAsSystem` (ADR 025 amendment, 2026-09-28).
 - **No I/O in the body.** Every effect — dispatch, GitHub, SQLite, notify — is a plain function in the deps object, called inside a named `ctx.run` with a bounded retry policy. Replay never repeats a completed step. When a Legacy function already does the work, move it out of the Legacy caller first, with no behaviour change, and give it the reservation as a parameter: the launch must not release a reservation the workflow holds (AII-1052, AII-1053).
 - **Exact run identity.** Dispatch with `returnRunDetails: true`; an `unknown` outcome reconciles by exact run title, never by a second dispatch. The title must be the one the run kind's own workflow file sets: Legacy `findWorkflowRunId` matches the implementation prefix, so a planning run never matched by key and a second dispatch took its run (AII-1020). `PlanningRun` looks up `Claude AI Planning — <key>` with a `created_at` floor and throws on an HTTP error, so a failed lookup retries and never launches a second run.
@@ -945,12 +945,22 @@ Known gap (AII-2036): a deployment can remain registered if the orchestrator die
 
 ### Base KG refresh holds
 
-The boot-resolved refresh identity uses the code repo's `KgRepo` key in base mode. `KgRepo.submit` includes `baseMode: true` on both new and resumed workflow inputs; customer inputs omit it. A base-mode hold has no snapshot PR: status returns `snapshotPr: null` and tools return `snapshotPrUrl: null`. Accept imports the held dispatch package into Stardog; cancel and timeout need no PR comment, close or merge. Clean and warnings reports import without invoking the sidecar rail. Dry runs keep their existing behavior.
+The boot-resolved refresh identity uses the fixed `kg-base` `KgRepo` key in base mode. `KgRepo.submit` includes `baseMode: true` on both new and resumed workflow inputs; customer inputs omit it. A base-mode hold has no snapshot PR: status returns `snapshotPr: null` and tools return `snapshotPrUrl: null`. Accept imports the held dispatch package into Stardog; cancel and timeout need no PR comment, close or merge. Clean and warnings reports import without invoking the sidecar rail. Dry runs keep their existing behavior.
 
 
 ### Base refresh Stardog steps
 
 `KgRefresh` shares one cancellation commit point before merge or Stardog import.
+`served-triples` runs before the dispatch, not in the import. A live base-mode run
+with no baseline counts every named graph of the run's frozen target with one
+`ctx.run` step (`countTriplesPerGraph`), and the dispatch envelope carries the sum
+of the graphs whose name does not start with `tag:stardog:`. It uses
+`maxRetryAttempts: 3`, spaced by the same poll interval as `stardog-ready`, so a
+slow endpoint is not given up in under a second. The number is journaled: a
+dispatch retry or a replay sends the same number and never counts again. When every
+attempt fails, the run ends as `workflow_error` before the dispatch; a run never
+starts with an unknown count. A dry run, a run with a baseline, a resumed hold and
+a customer-mode run do not count.
 `stardog-ready` signs in (in token mode that is all it does; in password mode it
 then sends one `ASK {}` query to the database of the refresh's frozen target),
 retrying every 30 seconds for up to ten minutes
@@ -1014,10 +1024,11 @@ Setting both intervals avoids the SDK's default ten-second cap. Restate owns the
 retries and restart recovery; the workflow has no polling loop or clock deadline.
 `stardog-verify` uses `maxRetryAttempts: 3` and compares a billed COUNT query with
 `expectedTriples`. Only then does `baseline` record the report's part counts.
-A configuration error ends `stardog-wait` and `stardog-verify` at once, with no
-retry: a missing Stardog Run token, an import that needs token mode
-(`stardog-wait` only) or, in password mode, a query address that is not a valid
-HTTPS URL. Each other error keeps the step's retry options.
+A configuration error ends `served-triples`, `stardog-wait` and `stardog-verify` at
+once, with no retry: a missing Stardog Run token, an unconfigured client
+(`served-triples`), an import that needs token mode (`stardog-wait` only) or, in
+password mode, a query address that is not a valid HTTPS URL. Each other error
+keeps the step's retry options.
 Failures end `stardog-import-failed` without changing the baseline. Only failures
 after `stardog-import` returns (wait or verify), and a failure after an accepted
 clear, include the warning that Stardog has no good graph until a new import

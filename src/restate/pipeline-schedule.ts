@@ -4,11 +4,12 @@
  * occurrence, and `lastFiredOccurrence` records whether that occurrence fired, the way the
  * `dispatched` row marks a picked-up issue. The poll loop is the tick (`checkPipelineSchedules`).
  * There is no delayed self-send and no pending invocation, so there is nothing to cancel or re-arm.
+ * An empty object means "off", except for a pipeline with `defaults`: the first `check` stores an
+ * enabled schedule whose latest occurrence is due.
  *
  * Same contract shape as `RunnerBackend` (ADR 039): `get` (shared), `set` (exclusive, ingressPrivate),
  * and strict validation that throws a `TerminalError` 400 and leaves state unchanged. No `seed`
- * handler exists: an empty object already means "off". No secret enters state, because Restate
- * journals every handler input.
+ * handler exists. No secret enters state, because Restate journals every handler input.
  */
 import * as restate from "@restatedev/restate-sdk";
 import type { ObjectContext, ObjectSharedContext } from "@restatedev/restate-sdk";
@@ -24,7 +25,7 @@ export type BusyRead =
 export type FireAnswer =
   /** The run started. */
   | { outcome: "started"; runId: string }
-  /** The start was refused because the worker is busy: NOT fired. */
+  /** The pipeline cannot start yet (for example, the worker is busy): NOT fired. */
   | { outcome: "busy"; detail: string }
   /** Any other refusal: fired, and not retried this occurrence. */
   | { outcome: "refused"; detail: string };
@@ -35,6 +36,8 @@ export interface ScheduledPipeline {
   /** Optional. Ends a run this schedule started that waits for a person's decision. Must be idempotent. */
   replace?(ctx: ObjectContext, runId: string): Promise<void>;
   fire(ctx: ObjectContext): Promise<FireAnswer>;
+  /** Optional. The schedule `check` stores, enabled, when the object has no state. */
+  defaults?: { time: string; zone: string };
 }
 
 export interface PipelineScheduleDeps {
@@ -216,7 +219,13 @@ export function createPipelineSchedule(deps: PipelineScheduleDeps) {
 
   async function check(ctx: ObjectContext): Promise<{ action: CheckAction }> {
     const pipeline = Object.prototype.hasOwnProperty.call(deps.pipelines, ctx.key) ? deps.pipelines[ctx.key] : undefined;
-    const state = await ctx.get<PipelineScheduleState>(STATE_KEY);
+    let state = await ctx.get<PipelineScheduleState>(STATE_KEY);
+    if (!state && pipeline?.defaults) {
+      // Stored before `busy` and `fire`: their busy answers write nothing.
+      const { time, zone } = pipeline.defaults;
+      state = { enabled: true, time, zone, lastFiredOccurrence: null, lastStartedRunId: null, lastResult: null };
+      ctx.set<PipelineScheduleState>(STATE_KEY, state);
+    }
     if (!pipeline || !state?.enabled || !state.time || !state.zone) return { action: "none" };
 
     const now = await clock(ctx);

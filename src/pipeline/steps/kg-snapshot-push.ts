@@ -701,10 +701,20 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
       lostTeams = affectedTeams.map(team => ({ team, servedIssues: -1 }));
       failedTeams = affectedTeams;
       if (!baseline) {
-        if (!dryRun) {
+        // No stored baseline: there is nothing to compare this snapshot against. A graph that lacks
+        // a team's issues must not go live, so a failed tracker team holds first. Otherwise the
+        // target database decides (AII-2639): when the orchestrator counted triples already served,
+        // the load replaces a graph with no earlier load to compare with, and a person must accept
+        // it; an empty database is a genuine first load and publishes. This branch sets `held`
+        // itself, since the guard below needs a baseline.
+        if (!dryRun && affectedTeams.length > 0) {
+          held = true;
+          heldCause = "tracker-missing";
+          heldDetail = `first load into Stardog: tracker data is missing for team(s): ${affectedTeams.join(", ")}`;
+        } else if (!dryRun && (context.data.kgServedTriples ?? 0) > 0) {
           held = true;
           heldCause = "no-baseline";
-          heldDetail = "first load into Stardog: no earlier load to compare with";
+          heldDetail = `Stardog already holds ${context.data.kgServedTriples} triples and no earlier load is stored to compare with`;
         }
         for (const [part, count] of Object.entries(partCounts)) partRows.push({ part, prev: "missing", next: String(count), delta: "—" });
       } else if ((!trackerFetched || affectedTeams.length > 0) && Object.keys(baseline.parts).some(part => TRACKER_NT_FILES.has(part))) {
@@ -983,7 +993,9 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
         ? acceptBlocked
           ? "held — accepting would drop served issues of: " + lostTeams.map((t) => `${t.team} (${t.servedIssues < 0 ? "unknown" : t.servedIssues})`).join(", ")
           : "held — tracker data is missing and the run waits for an operator decision"
-        : heldCause === "no-baseline" ? "held — no earlier Stardog load to compare with" : "held — a shrink waits for an operator decision"
+        : heldCause === "no-baseline"
+        ? "held — Stardog already holds a graph and no earlier load is stored to compare with"
+        : "held — a shrink waits for an operator decision"
       : warnings.length > 0
         ? dryRun
           ? "warnings (dry-run — no push)"

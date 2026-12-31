@@ -1,4 +1,5 @@
 import { setOrchestratorSetting } from "../orchestrator-settings.js";
+import { KG_BASE_RUN_KEY } from "../kg-refresh-source.js";
 // Unit tests for the kg-refresh production composer and ingress client (AII-895).
 // No Docker and no Restate runtime: the services are only constructed, the GHA dispatch
 // is exercised against a mocked postWorkflowDispatch, and the client against a faked fetch.
@@ -43,6 +44,17 @@ vi.mock("../restate/kg-refresh-workflow.js", async (importOriginal) => {
     },
   };
 });
+const capturedScheduleDeps: { current?: import("../restate/pipeline-schedule.js").PipelineScheduleDeps } = {};
+vi.mock("../restate/pipeline-schedule.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../restate/pipeline-schedule.js")>();
+  return {
+    ...actual,
+    createPipelineSchedule: (deps: import("../restate/pipeline-schedule.js").PipelineScheduleDeps) => {
+      capturedScheduleDeps.current = deps;
+      return actual.createPipelineSchedule(deps);
+    },
+  };
+});
 const appendLogIfAbsent = vi.fn((_entry: unknown) => 1);
 vi.mock("../log.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../log.js")>()),
@@ -62,9 +74,11 @@ vi.mock("../runner-mode.js", async (importOriginal) => ({
 const runnerMode = { current: "default" };
 const kgSetting: { current: { mode: "github-actions" | "fly-machines"; source: "db" | "env" | "default" } | null } = { current: null };
 const kgMappingSize: { current: { machineCpus?: number; machineMemoryMb?: number } } = { current: {} };
+/** `null` keeps the customer fixture mapping; a test that needs another set replaces it. */
+const kgMappings: { current: Record<string, { owner: string; repo: string; dependencyTokenScope?: string }> | null } = { current: null };
 vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
-  getMappings: () => ({ AII: { owner: "acme", repo: "kg", dependencyTokenScope: "installation", ...kgMappingSize.current } }),
+  getMappings: () => kgMappings.current ?? ({ AII: { owner: "acme", repo: "kg", dependencyTokenScope: "installation", ...kgMappingSize.current } }),
 }));
 
 import {
@@ -160,6 +174,7 @@ const syncedWorkflow = githubFile(fs.readFileSync(path.join(__dirname, "../../wo
 beforeEach(() => {
   postWorkflowDispatch.mockReset();
   resolvedPath.current = "github-actions";
+  kgMappings.current = null;
   __clearWorkflowProbeCacheForTests();
   fakeFetch({ [WORKFLOW_FILE]: syncedWorkflow }).install();
 });
@@ -451,9 +466,10 @@ describe("the dispatch closure writes nothing", () => {
 describe("buildEnvelope", () => {
   it.each([false, true])("reads the current sources document at envelope time (base=%s)", async base => {
     await testDb({ mode: "memory" });
-    const source = base ? { mode: "base" as const, runRepo: "acme/kg", kgCodeRepo: "acme/kg", kgNamespace: "https://kg/", kgGraphName: "graph", kgGraphLabel: "Graph", kgStardogDb: "database" } : undefined;
+    const source = base ? { mode: "base" as const, runRepo: KG_BASE_RUN_KEY, kgNamespace: "https://kg/", kgGraphName: "graph", kgStardogDb: "database" } : undefined;
     createProductionKgRefreshServices(makeInput({ source }));
-    const build = () => capturedWorkflowDeps.current!.buildEnvelope({ triggerId: "sources" }, "KG");
+    const record = { dispatchId: "sources", issueId: "kg-refresh", phase: "kg-refresh", repo: "acme/kg", executionMode: "fly-machines" } as const;
+    const build = () => capturedWorkflowDeps.current!.buildEnvelope({ triggerId: "sources" }, "KG", record);
     expect(build()).not.toHaveProperty("kgSourcesYml");
     for (const document of ["namespace: https://one/\n", "# café\nnamespace: https://two/\n"]) {
       setOrchestratorSetting("kgSourcesYml", document);
@@ -483,6 +499,12 @@ describe("buildEnvelope", () => {
     });
     expect(envelope).not.toHaveProperty("kgAccept" + "NewBaseline");
     expect(envelope).not.toHaveProperty("kgBaseline" + "Actor");
+  });
+
+  it("omits the token scope from a customer-mode envelope when the KG mapping has none", () => {
+    kgMappings.current = { AII: { owner: "acme", repo: "kg" } };
+    createProductionKgRefreshServices(makeInput());
+    expect(capturedWorkflowDeps.current!.buildEnvelope({ triggerId: "t-1" }, "KG")).not.toHaveProperty("dependencyTokenScope");
   });
 });
 
@@ -1163,15 +1185,115 @@ describe("launchKeptMachine: the dispatch step's Fly write", () => {
 
 
 describe("base production composition", () => {
-  it("uses the code mapping identity, values and dependency scope", () => {
-    const source = { mode: "base" as const, runRepo: "acme/kg", kgCodeRepo: "acme/kg", kgNamespace: "https://kg/", kgGraphName: "graph", kgGraphLabel: "Graph", kgStardogDb: "database" };
-    createProductionKgRefreshServices(makeInput({ source, resolveExecutionMode: () => "local-docker" }));
-    expect(capturedWorkflowDeps.current!.buildEnvelope({ triggerId: "base-dispatch", baseMode: true }, "KG")).toMatchObject({ kgSourceRepo: "acme/kg", kgBaseMode: true, kgNamespace: "https://kg/", kgCodeRepo: "acme/kg", kgGraphName: "graph", kgGraphLabel: "Graph", kgStardogDb: "database", dependencyTokenScope: "installation" });
-    expect(capturedWorkflowDeps.current!.resolveDispatchRecord("base-dispatch").repo).toBe("acme/kg");
-    const tokens = capturedWorkflowDeps.current!.mintRunTokens({ dispatchId: "base-dispatch", ttlSeconds: 600 });
+  const baseSource = {
+    mode: "base" as const, runRepo: KG_BASE_RUN_KEY,
+    kgNamespace: "https://kg/", kgGraphName: "graph", kgStardogDb: "database",
+  };
+  const mapping = { owner: "acme", repo: "kg", dependencyTokenScope: "installation" };
+
+  it("gives the KG schedule a nightly default in base mode", () => {
+    createProductionKgRefreshServices(makeInput({ source: baseSource }));
+    expect(capturedScheduleDeps.current!.pipelines["kg-refresh"].defaults).toEqual({ time: "23:30", zone: "America/Denver" });
+  });
+
+  it("gives the KG schedule no default in customer mode", () => {
+    createProductionKgRefreshServices(makeInput());
+    expect(capturedScheduleDeps.current!.pipelines["kg-refresh"]).not.toHaveProperty("defaults");
+  });
+
+  it("uses the picked project's identity, values and dependency scope", async () => {
+    await testDb({ mode: "memory" });
+    kgMappings.current = { AII: mapping };
+    createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    const deps = capturedWorkflowDeps.current!;
+    const record = deps.resolveDispatchRecord("base-dispatch");
+    expect(record.repo).toBe("acme/kg");
+    expect(deps.buildEnvelope({ triggerId: "base-dispatch", baseMode: true }, "KG", record)).toMatchObject({
+      kgSourceRepo: "acme/kg", kgBaseMode: true, kgNamespace: "https://kg/", kgCodeRepo: "acme/kg",
+      kgGraphName: "graph", kgGraphLabel: "graph", kgStardogDb: "database", dependencyTokenScope: "installation",
+    });
+    const tokens = deps.mintRunTokens({ dispatchId: "base-dispatch", ttlSeconds: 600 }, record);
     const verified = verifyRunToken(tokens.publicationToken, "secret", "publication", { consume: false });
     expect(verified.ok && verified.claims.repository).toBe("acme/kg");
   });
+
+  it("asks for the installation scope when the picked project has none", async () => {
+    await testDb({ mode: "memory" });
+    kgMappings.current = { AII: { owner: "acme", repo: "kg" } };
+    createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    const deps = capturedWorkflowDeps.current!;
+    const record = deps.resolveDispatchRecord("base-dispatch");
+    expect(deps.buildEnvelope({ triggerId: "base-dispatch", baseMode: true }, "KG", record).dependencyTokenScope).toBe("installation");
+  });
+
+  it("uses one project for the whole refresh: a project added after resolve changes nothing", async () => {
+    await testDb({ mode: "memory" });
+    kgMappings.current = {
+      B: { owner: "acme", repo: "x" },
+      A: { owner: "acme", repo: "y", dependencyTokenScope: "installation" },
+      C: { owner: "other", repo: "z" },
+    };
+    createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    const deps = capturedWorkflowDeps.current!;
+    const record = deps.resolveDispatchRecord("base-dispatch");
+    expect(record.repo).toBe("acme/y");
+    // A project that would sort first is added after the resolve step journaled its pick.
+    kgMappings.current = { "0": { owner: "acme", repo: "first", dependencyTokenScope: "installation" }, ...kgMappings.current };
+    const envelope = deps.buildEnvelope({ triggerId: "base-dispatch", baseMode: true }, "KG", record);
+    expect(envelope.kgSourceRepo).toBe("acme/y");
+    expect(envelope.kgCodeRepo).toBe("acme/y");
+    expect(envelope.dependencyTokenScope).toBe("installation");
+    const tokens = deps.mintRunTokens({ dispatchId: "base-dispatch", ttlSeconds: 600 }, record);
+    const verified = verifyRunToken(tokens.publicationToken, "secret", "publication", { consume: false });
+    expect(verified.ok && verified.claims.repository).toBe("acme/y");
+    expect(verified.ok && verified.mappingTeamKey).toBe("A");
+    // The dispatch row keeps the same pick.
+    expect(record.repo).toBe("acme/y");
+  });
+
+  it("fails the mint when the journaled project is gone, instead of picking another", async () => {
+    await testDb({ mode: "memory" });
+    kgMappings.current = { AII: mapping };
+    createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    const deps = capturedWorkflowDeps.current!;
+    const record = deps.resolveDispatchRecord("base-dispatch");
+    kgMappings.current = { OTHER: { owner: "other", repo: "z" } };
+    expect(() => deps.mintRunTokens({ dispatchId: "base-dispatch", ttlSeconds: 600 }, record)).toThrow(/no project mapping/);
+  });
+
+  it("reads the graph label when the envelope is built", async () => {
+    // Fresh modules so the settings writer and the production reader share this test's database.
+    const { prod, settings } = (await testDb({ mode: "memory", modules: {
+      prod: () => import("../restate/kg-refresh-production.js"),
+      settings: () => import("../orchestrator-settings.js"),
+    } })).modules;
+    kgMappings.current = { AII: mapping };
+    prod.createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    const deps = capturedWorkflowDeps.current!;
+    const record = deps.resolveDispatchRecord("base-dispatch");
+    const build = () => deps.buildEnvelope({ triggerId: "base-dispatch", baseMode: true }, "KG", record);
+    expect(build().kgGraphLabel).toBe("graph");
+    settings.setOrchestratorSetting("kgGraphLabel", "Stored Label");
+    expect(build().kgGraphLabel).toBe("Stored Label");
+    settings.setOrchestratorSetting("kgGraphLabel", null);
+    expect(build().kgGraphLabel).toBe("graph");
+  });
+
+  it("throws kg-no-projects from resolve with no project", async () => {
+    kgMappings.current = {};
+    createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    expect(() => capturedWorkflowDeps.current!.resolveDispatchRecord("base-dispatch")).toThrow("kg-no-projects");
+  });
+
+  it("answers mappingExists from the picker in base mode", () => {
+    kgMappings.current = {};
+    const empty = createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    expect(empty.toolDeps.mappingExists()).toBe(false);
+    kgMappings.current = { AII: mapping };
+    const filled = createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    expect(filled.toolDeps.mappingExists()).toBe(true);
+  });
+
   it("refuses GHA before base dispatch", () => {
     runnerMode.current = "gha";
     try { expect(() => resolveKgExecutionMode({ flySessionsToken: "token", flySessionsApp: "app" }, true)).toThrow("base-mode-needs-fly-or-local"); }

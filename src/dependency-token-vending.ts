@@ -9,6 +9,7 @@ export interface HandleDependencyTokenInput {
   githubAppId: string;
   githubAppPrivateKey: string;
   resolveMapping: (mappingTeamKey: string) => RepoMapping | undefined;
+  kgBaseMode: boolean;
 }
 
 export interface HandleDependencyTokenOutput {
@@ -52,7 +53,9 @@ export async function handleDependencyTokenRequest(
     return AUTH_FAILURE;
   }
 
-  if (mapping.dependencyTokenScope !== "installation") {
+  // Both conditions: a customer-mode refresh has the same phase and runs the customer's KG repo code.
+  const baseKgRefresh = input.kgBaseMode && verified.claims.phase === "kg-refresh";
+  if (!baseKgRefresh && mapping.dependencyTokenScope !== "installation") {
     console.warn(`[dependency-token] dependencyTokenScope not enabled for teamKey=${verified.mappingTeamKey}`);
     return AUTH_FAILURE;
   }

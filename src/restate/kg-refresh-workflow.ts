@@ -356,10 +356,11 @@ export interface KgRefreshWorkflowDependencies {
   stardogReadyBudgetMs?: number;
   rail: KgRailDeps;
   kgSourceRepo: string;
-  mintRunTokens(input: { dispatchId: string; ttlSeconds: number }): { runToken: string; progressToken: string; publicationToken: string };
+  /** `record` is the journaled `resolve` result; base mode reads its `repo` so one refresh uses one project. */
+  mintRunTokens(input: { dispatchId: string; ttlSeconds: number }, record?: KgDispatchRecord): { runToken: string; progressToken: string; publicationToken: string };
   dispatch(input: KgDispatchInput): Promise<KgDispatchResult>;
   /** Builds the run's `RunConfigV1` from the run input and the run title. Pure; the `envelope` step journals the result. */
-  buildEnvelope(run: KgRefreshRunInput, issueIdentifier: string): RunConfigV1;
+  buildEnvelope(run: KgRefreshRunInput, issueIdentifier: string, record?: KgDispatchRecord): RunConfigV1;
   /** Computes the row's values from config and the environment, with no store I/O; the `resolve` step journals the answer. */
   resolveDispatchRecord(dispatchId: string): KgDispatchRecord;
   /** The Fly sessions app a new kept machine would be created in; `claim` destroys a kept machine recorded in another app. Absent: no app check. */
@@ -473,7 +474,8 @@ export const KG_REFRESH_PAST_MERGE_MESSAGE = "past-merge";
 export const KG_REFRESH_NO_REFRESH_MESSAGE = "no-refresh-in-flight";
 
 export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
-  const { owner, repo: repoName } = parseKgSourceRepo(deps.kgSourceRepo);
+  // Parsed only when a snapshot-PR path first needs it: a base-mode key (`kg-base`) is not a repository.
+  const sourceSlug = () => parseKgSourceRepo(deps.kgSourceRepo);
   const retentionMs = deps.retentionMs ?? restateRetentionMs();
   const bootstrapDeadlineMs = deps.bootstrapDeadlineMs ?? KG_REFRESH_BOOTSTRAP_DEADLINE_MS;
   const totalDeadlineMs = deps.totalDeadlineMs ?? KG_REFRESH_TOTAL_DEADLINE_MS;
@@ -687,6 +689,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
       heldPr = undefined;
       // A resumed run that starts the close has consumed the hold: a kill must not reopen it for an Accept on a closed PR.
       if (resume) ctx.set("holdConsumed", true);
+      const { owner, repo: repoName } = sourceSlug();
       try {
         await ctx.run("close-snapshot-pr", () => closeSnapshotPr(deps.rail, owner, repoName, number, gate, branch), { maxRetryAttempts: 3 });
       } catch (err) {
@@ -785,9 +788,29 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
       const ttlSeconds = Math.ceil(totalDeadlineMs / 1000);
       const issueIdentifier = `KG-REFRESH · ${triggerId}`;
       // Journaled once: every retry of the dispatch step sends this same envelope.
-      const envelope = await ctx.run("envelope", () => deps.buildEnvelope(input, issueIdentifier));
+      const envelope = await ctx.run("envelope", () => deps.buildEnvelope(input, issueIdentifier, record));
       if (input.baseMode && envelope.kgStardogDb && envelope.kgGraphName) {
         stardogTarget = kgHoldSchema.shape.stardogTarget.parse({ db: envelope.kgStardogDb, graphName: envelope.kgGraphName });
+      }
+      // A live base-mode run with no baseline cannot tell an empty database from a full one, so the
+      // orchestrator counts what the target already serves and sends the number in the envelope
+      // (AII-2639). The runner cannot reach Stardog. A dry run publishes nothing, a run with a
+      // baseline compares against it, and a resume returned above: none of them count.
+      // Journaled once, so a dispatch retry or a replay sends the same number and never counts again.
+      let dispatchEnvelope = envelope;
+      if (input.baseMode && !input.dryRun && !input.baseline) {
+        const servedTriples = await ctx.run("served-triples", async () => {
+          if (!deps.stardog) throw new restate.TerminalError("Stardog client is not configured");
+          if (!stardogTarget) throw new restate.TerminalError("Base refresh has no Stardog target");
+          try {
+            const { graphs } = await deps.stardog.countTriplesPerGraph(stardogTarget);
+            // Stardog's own graphs start with `tag:stardog:`; everything else is ours.
+            return graphs.filter((g) => !g.graph.startsWith("tag:stardog:")).reduce((sum, g) => sum + g.triples, 0);
+          } catch (err) {
+            throw stardogStepError(err);
+          }
+        }, { ...stardogWaitOptions(deps.stardogPollMs ?? 30_000), maxRetryAttempts: 3 });
+        dispatchEnvelope = { ...envelope, kgServedTriples: servedTriples };
       }
 
       // Tokens are minted inside the journaled step and never leave it: the step result
@@ -831,10 +854,10 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
               ...(existing.logsUrl ? { runUrl: existing.logsUrl } : {}),
             };
           }
-          minted ??= deps.mintRunTokens({ dispatchId, ttlSeconds });
+          minted ??= deps.mintRunTokens({ dispatchId, ttlSeconds }, record);
           const machineNonce = executionMode === GHA_EXECUTION_MODE ? null : deps.deriveMachineNonce(dispatchId, attempt);
           const result = await deps.dispatch({
-            envelope, tokens: minted, dispatchId, machine, jobTimeoutMinutes, machineId: claim.machineId, executionMode, machineNonce,
+            envelope: dispatchEnvelope, tokens: minted, dispatchId, machine, jobTimeoutMinutes, machineId: claim.machineId, executionMode, machineNonce,
             ...(deps.serve !== undefined && { serve: deps.serve }),
           });
           return {
@@ -1020,6 +1043,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
         if (cancelled) return cancelled;
         heldPr = undefined; // merging: a cancel past here must not close the PR
         ctx.set("step", "merge");
+        const { owner, repo: repoName } = sourceSlug();
         try {
           const mergeResult = await ctx.run(
             "merge",
@@ -1252,6 +1276,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           ctx.console.log(`[KgRefresh] decided accept by ${actor ?? "unknown"}: dispatch ${dispatchId} snapshot PR #${heldPrNumber}`);
           // The note is best effort: the merge is what matters. The step is never interrupted by a Restate
           // cancel; the commit point sees a cancel that arrives during it.
+          const { owner, repo: repoName } = sourceSlug();
           try {
             await ctx.run("baseline-accept-note", () => postBaselineAcceptNote(deps.rail, owner, repoName, heldPrNumber, actor ?? "unknown"), { maxRetryAttempts: 3 });
           } catch (err) {
@@ -1627,6 +1652,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
         // A held report with no PR number still pushed its branch; nothing else will delete it.
         if (!input.baseMode && report.failureCode === "KG_SNAPSHOT_HELD" && report.snapshotPr === undefined && report.snapshotBranch) {
           const branch = report.snapshotBranch;
+          const { owner, repo: repoName } = sourceSlug();
           try {
             await ctx.run("delete-held-branch", () => deleteSnapshotBranch(deps.rail, owner, repoName, branch), { maxRetryAttempts: 3 });
           } catch (err) {
@@ -1641,6 +1667,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           report.failureCode ?? "report_failed",
         );
         if (!input.baseMode && report.snapshotPr !== undefined) {
+          const { owner, repo: repoName } = sourceSlug();
           await ctx.run("close-snapshot-pr", () =>
             closeSnapshotPr(deps.rail, owner, repoName, report.snapshotPr!, report.failureCode ?? "failed", report.snapshotBranch));
         }

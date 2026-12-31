@@ -196,6 +196,15 @@ describe("kg.remote-store", () => {
     expect(JSON.stringify(result)).not.toContain("password-sentinel");
   });
 
+  it("passes in password mode with a database and no stored namespace", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode();
+    kg.setStardogValues({ db: "bd-kg-7" });
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toEqual([{ state: "pass", detail: "The Stardog store values are set" }]);
+  });
+
   it("names only the token when a database and a namespace have no credential", async () => {
     const { kg, check } = await storedCheck();
     kgImage.remote = true;
@@ -288,7 +297,6 @@ describe("env.breaker-threshold", () => {
 
 describe("settings.seeded", () => {
   it.each([
-    ["KG_CODE_REPO", "kg_code_repo", "owner/name", "bad"],
     ["KG_GRAPH_LABEL", "kg_graph_label", "My graph", "bad\n"],
   ])("checks the %s seed and its admin page", async (variable, key, value, invalid) => {
     expect(await run("settings.seeded", { env: { [variable]: value }, readSetting: rows({ [key]: value }) })).toMatchObject([{ state: "pass" }]);

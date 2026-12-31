@@ -310,3 +310,62 @@ it("never returns or stores the password", async () => {
   expect(JSON.stringify(dedup.getDb().prepare("SELECT * FROM settings").all())).not.toContain(PASSWORD);
   expect(dedup.getDb().prepare("SELECT * FROM model_protected_secrets").all()).toEqual([]);
 });
+
+const DEFAULT_NAMESPACE = "https://kg.builddown.ai/bd-kg-7/";
+
+it("defaults the graph name and namespace from the database in password mode, without storing them", async () => {
+  const { modules: { kg, dedup } } = await fixture();
+  stubLogin();
+  kg.setStardogValues({ db: "bd-kg-7" });
+  expect(kg.getStardogValues()).toMatchObject({ graphName: "bd-kg-7", namespace: DEFAULT_NAMESPACE });
+  expect(kg.stardogChildEnv().KG_NAMESPACE).toBe(DEFAULT_NAMESPACE);
+  expect(dedup.getDb().prepare("SELECT key FROM settings").all()).toEqual([{ key: "kg_stardog_db" }]);
+});
+
+it.each([
+  ["graph name", { graphName: "stored-graph" }, { graphName: "stored-graph", namespace: DEFAULT_NAMESPACE }],
+  ["namespace", { namespace: "https://stored.example/" }, { graphName: "bd-kg-7", namespace: "https://stored.example/" }],
+])("keeps a stored %s and defaults the other value", async (_label, stored, expected) => {
+  const { modules: { kg } } = await fixture();
+  stubLogin();
+  kg.setStardogValues({ db: "bd-kg-7", ...stored });
+  expect(kg.getStardogValues()).toMatchObject(expected);
+});
+
+it("defaults a cleared row in password mode and leaves it empty in token mode", async () => {
+  const { modules: { kg } } = await fixture();
+  kg.setStardogValues({ db: "bd-kg-7", graphName: "", namespace: "" });
+  expect(kg.getStardogValues()).toMatchObject({ graphName: "", namespace: "" });
+  stubLogin();
+  expect(kg.getStardogValues()).toMatchObject({ graphName: "bd-kg-7", namespace: DEFAULT_NAMESPACE });
+});
+
+it("has no default in password mode without a database", async () => {
+  const { modules: { kg } } = await fixture();
+  stubLogin();
+  expect(kg.getStardogValues()).toMatchObject({ db: "", graphName: "", namespace: "" });
+});
+
+it("has no default in token mode with a database", async () => {
+  const { modules: { kg } } = await fixture();
+  kg.setStardogValues({ db: "bd-kg-7", token: "stored-token" });
+  expect(kg.getStardogValues()).toMatchObject({ passwordMode: false, graphName: "", namespace: "" });
+});
+
+it("does not default the graph name to a database name that fails the graph name rule", async () => {
+  const { modules: { kg } } = await fixture();
+  stubLogin();
+  kg.setStardogValues({ db: "bad.name" });
+  expect(kg.getStardogValues()).toMatchObject({ graphName: "", namespace: "https://kg.builddown.ai/bad.name/" });
+});
+
+it("resolves a base-mode refresh source from the defaults", async () => {
+  const { modules: { kg } } = await fixture();
+  const { resolveKgRefreshSource } = await import("../kg-refresh-source.js");
+  stubLogin();
+  kg.setStardogValues({ db: "bd-kg-7" });
+  const { db, graphName, namespace } = kg.getStardogValues();
+  expect(resolveKgRefreshSource(undefined, {
+    kgNamespace: namespace, kgGraphName: graphName, kgStardogDb: db,
+  })).toMatchObject({ mode: "base", kgGraphName: "bd-kg-7", kgNamespace: DEFAULT_NAMESPACE });
+});

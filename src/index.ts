@@ -8,7 +8,7 @@ import { capturePrMerge, markCaptureGone } from "./merge-capture.js";
 import { handleKgPackageUpload } from "./kg-package-upload.js";
 import { handleKgPrCachePut, handleKgPrCacheGet } from "./kg-pr-cache.js";
 import { DATA_ROOT as KG_PACKAGE_DATA_ROOT } from "./kg-refresh.js";
-import { resolveKgRefreshSource, setBootKgRefreshSource, kgRefreshRunRepo, getBootKgRefreshSource } from "./kg-refresh-source.js";
+import { resolveKgRefreshSource, setBootKgRefreshSource, kgRefreshRunRepo, getBootKgRefreshSource, pickKgRunProject } from "./kg-refresh-source.js";
 import { getStardogValues } from "./kg-graph-source.js";
 import { bindKey, clearKeyBinding } from "./restate/key-binding.js";
 import { initKeyBindingsTable } from "./key-bindings.js";
@@ -174,7 +174,7 @@ import {
 import { applyVolumeSnapshotRetention, applyVolumeSnapshotRetentionAtBoot } from "./fly-volumes.js";
 import { createProductionReviewFixServices, withReviewFixRestateIdentityKey } from "./restate/review-fix-production.js";
 import { sweepOnRegistered } from "./webhook-redelivery.js";
-import { findKgMapping, createKgFindRunByTitle, createProductionKgRefreshServices, bindKeptMachineFly } from "./restate/kg-refresh-production.js";
+import { createKgFindRunByTitle, createProductionKgRefreshServices, bindKeptMachineFly } from "./restate/kg-refresh-production.js";
 import { createKgRepo } from "./restate/kg-repo.js";
 import { IMPLEMENTATION_CONTEXT_BASE_BRANCH_KEY, IMPLEMENTATION_CONTEXT_BASE_BRANCH_FIELD_VALUE_KEY, IMPLEMENTATION_CONTEXT_RUNNER_MODE_KEY, IMPLEMENTATION_CONTEXT_GROUPING_PARENT_KEY, IMPLEMENTATION_CONTEXT_ISSUE_MODELS_KEY, createProductionImplementationRunServices } from "./restate/implementation-run-production.js";
 import { createImplementationAdmissionTerminationHook, createImplementationRunIngressClient } from "./restate/implementation-run-client.js";
@@ -3631,6 +3631,22 @@ export function handleReviewPublicationRequest(
   });
 }
 
+/**
+ * Base-mode credential preflight: probes the project the next refresh would pick. No project is
+ * not a failure — the trigger's own gate refuses it.
+ */
+export async function kgBaseRunPreflight(config: Pick<AppConfig, "githubAppId" | "githubAppPrivateKey">) {
+  const picked = pickKgRunProject(getMappings());
+  if (!picked) return { ok: true, checkedAt: Date.now(), results: [] };
+  return runKgRefreshPreflight({
+    githubAppId: config.githubAppId,
+    githubAppPrivateKey: config.githubAppPrivateKey,
+    kgSourceRepo: `${picked.owner}/${picked.repo}`,
+    kgBaseMode: true,
+    kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+  });
+}
+
 export function startServer(
   config: AppConfig,
   registry: ProviderRegistry,
@@ -3735,6 +3751,7 @@ export function startServer(
           githubAppId: config.githubAppId,
           githubAppPrivateKey: config.githubAppPrivateKey,
           resolveMapping: (key) => getMappings()[key],
+          kgBaseMode: getBootKgRefreshSource()?.mode === "base",
         });
         res.writeHead(result.status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(result.body));
@@ -4780,10 +4797,8 @@ async function main(): Promise<void> {
 
   const config = loadConfig();
   const graph = getStardogValues();
-  const stored = getOrchestratorSettings();
   const refreshSource = resolveKgRefreshSource(config.kgSourceRepo, {
-    kgCodeRepo: stored.kgCodeRepo, kgNamespace: graph.namespace, kgGraphName: graph.graphName,
-    kgGraphLabel: stored.kgGraphLabel, kgStardogDb: graph.db,
+    kgNamespace: graph.namespace, kgGraphName: graph.graphName, kgStardogDb: graph.db,
   });
   setBootKgRefreshSource(refreshSource);
   console.log(refreshSource.mode === "unavailable" ? `[kg-refresh] ${refreshSource.reason}` : `KG source: ${refreshSource.runRepo} (${refreshSource.mode})`);
@@ -4834,12 +4849,18 @@ async function main(): Promise<void> {
     // A served review fix intakes its call result through the same handler the HTTP callback
     // uses, with the ingress client's forward already bound (AII-2498).
     (input) => acceptReviewFixResult({ ...input, onReviewFixResult }));
-  // Register refresh services when boot resolved a customer or base run identity.
+  // Register refresh services when boot resolved a customer or base run identity. Base mode has no
+  // repository slug: `kgSlug` is customer-only, and every base path avoids reading it.
   const kgSourceRepo = kgRefreshRunRepo(config.kgSourceRepo);
   const source = getBootKgRefreshSource();
-  const kgSlug = kgSourceRepo ? parseKgSourceRepo(kgSourceRepo) : null;
-  const kgWorkflowToken = () => getInstallationToken(config.githubAppId, config.githubAppPrivateKey, kgSlug!.owner);
-  const kgComposition = kgSourceRepo && kgSlug
+  const kgBaseMode = source?.mode === "base";
+  const kgSlug = !kgBaseMode && kgSourceRepo ? parseKgSourceRepo(kgSourceRepo) : null;
+  // Base mode has no GitHub workflow to read; the callers below use their base forms instead.
+  const kgWorkflowToken = () => {
+    if (!kgSlug) throw new Error("KG workflow token requires a customer KG repository");
+    return getInstallationToken(config.githubAppId, config.githubAppPrivateKey, kgSlug.owner);
+  };
+  const kgComposition = kgSourceRepo
     ? createProductionKgRefreshServices({
       source: source?.mode !== "unavailable" ? source : undefined,
       kgSourceRepo,
@@ -4868,24 +4889,26 @@ async function main(): Promise<void> {
       keptMachineFly: () => bindKeptMachineFly(config.flySessionsToken!, config.flySessionsApp!),
       startLocalRunnerContainer,
       updateJobStatus,
-      getWorkflowRunStatus: async (runId) => {
-        const run = await getWorkflowRunStatus(await kgWorkflowToken(), kgSlug.owner, kgSlug.repo, runId);
-        if (!run) throw new Error(`workflow run ${runId} status unavailable`);
-        recordGhaRunCompleted(runId, run);
-        return { status: run.status, conclusion: run.conclusion };
-      },
-      findRunByTitle: createKgFindRunByTitle({ owner: kgSlug.owner, repo: kgSlug.repo, getToken: kgWorkflowToken }),
-      cancelWorkflowRun: async (runId) => cancelWorkflowRun(await kgWorkflowToken(), kgSlug.owner, kgSlug.repo, runId),
+      // Base mode never dispatches to GitHub Actions, so the workflow never needs these reads.
+      getWorkflowRunStatus: kgBaseMode
+        ? async () => ({ status: "unknown", conclusion: null })
+        : async (runId) => {
+          const run = await getWorkflowRunStatus(await kgWorkflowToken(), kgSlug!.owner, kgSlug!.repo, runId);
+          if (!run) throw new Error(`workflow run ${runId} status unavailable`);
+          recordGhaRunCompleted(runId, run);
+          return { status: run.status, conclusion: run.conclusion };
+        },
+      findRunByTitle: kgBaseMode ? async () => null : createKgFindRunByTitle({ owner: kgSlug!.owner, repo: kgSlug!.repo, getToken: kgWorkflowToken }),
+      cancelWorkflowRun: kgBaseMode ? async () => false : async (runId) => cancelWorkflowRun(await kgWorkflowToken(), kgSlug!.owner, kgSlug!.repo, runId),
       persistLastRefresh: defaultPersistLastRefresh,
       handleKgRefreshOutcome: (outcome, data) => handleKgRefreshOutcome(config, registry, outcome, data),
       isDeployHeld,
       readStatusRecord: defaultLoadLastRefresh,
-      runPreflight: () => runKgRefreshPreflight({
+      runPreflight: kgBaseMode ? () => kgBaseRunPreflight(config) : () => runKgRefreshPreflight({
         githubAppId: config.githubAppId,
         githubAppPrivateKey: config.githubAppPrivateKey,
         kgSourceRepo,
-        kgBaseMode: source?.mode === "base",
-        dependencyTokenScope: findKgMapping(kgSourceRepo)?.[1]?.dependencyTokenScope ?? undefined,
+        kgBaseMode: false,
         kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
       }),
     })

@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ObjectContext } from "@restatedev/restate-sdk";
+import { createKgRefreshSchedulePipeline } from "../restate/kg-refresh-schedule.js";
 import { checkPipelineSchedules, latestOccurrence, nextOccurrence } from "../restate/pipeline-schedule.js";
 import { resetRestateStatus, setRestateStatus } from "../restate/status.js";
 
@@ -41,6 +43,31 @@ describe("nextOccurrence", () => {
   it("returns the first occurrence after now", () => {
     expect(nextOccurrence(utc(2026, 10, 14, 14), "03:00", "UTC")).toBe("2026-10-15T03:00:00.000Z");
     expect(nextOccurrence(utc(2026, 10, 14, 2), "03:00", "UTC")).toBe("2026-10-14T03:00:00.000Z");
+  });
+});
+
+describe("createKgRefreshSchedulePipeline", () => {
+  const fireWith = (status: number, body: Record<string, unknown>) => {
+    const ctx = {
+      serviceClient: () => ({
+        trigger_kg_refresh: async () => ({ content: [{ type: "text", text: JSON.stringify({ status, body }) }] }),
+      }),
+    } as unknown as ObjectContext;
+    return createKgRefreshSchedulePipeline("acme/kg").fire(ctx);
+  };
+
+  it("has no defaults key unless defaults are passed", () => {
+    expect(createKgRefreshSchedulePipeline("acme/kg")).not.toHaveProperty("defaults");
+    const defaults = { time: "23:30", zone: "America/Denver" };
+    expect(createKgRefreshSchedulePipeline("acme/kg", defaults).defaults).toEqual(defaults);
+  });
+
+  it("answers busy for 422 kg-no-projects", async () => {
+    await expect(fireWith(422, { error: "kg-no-projects" })).resolves.toEqual({ outcome: "busy", detail: "kg-no-projects" });
+  });
+
+  it.each(["kg-mapping-not-found", "preflight-failed"])("answers refused for 422 %s", async (error) => {
+    await expect(fireWith(422, { error })).resolves.toEqual({ outcome: "refused", detail: `HTTP 422: ${error}` });
   });
 });
 

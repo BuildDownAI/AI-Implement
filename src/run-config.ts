@@ -172,9 +172,12 @@ export interface RunConfigV1 {
   prNumber?: string;
   baseBranch?: string;
   runnerPhase?: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
-  /** Refresh run identity (owner/repo): the KG repo in customer mode, the code repo in base mode. */
+  /** Refresh run identity (owner/repo): the customer KG repo in customer mode, the picked project's owner/repo in base mode. */
   kgSourceRepo?: string;
   baseline?: KgSnapshotBaseline;
+  /** The triples the target Stardog database already holds, counted by the orchestrator before a base-mode
+   *  dispatch that has no baseline (AII-2639). Absent when the count was not needed. */
+  kgServedTriples?: number;
   kgBaseMode?: true;
   /** Capability sign (AII-2323): the orchestrator accepts `details` on each invocation record. */
   callDetails?: true;
@@ -817,7 +820,7 @@ function pickKnownKeysWithModelSettingsResults(
   const { v, issue, prNumber, baseBranch, runnerPhase, branchPrefix, skillsRepo,
     runnerCallbackUrl, maxTurns, maxIterations, commentInstruction, sensitiveFiles,
     profiles, assigneeName, planningContext, groupingParent, dependencyTokenScope, repoPromptFiles, kgSourceRepo,
-    kgDryRun, kgSourceRef, referenceRepos, baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
+    kgDryRun, kgSourceRef, referenceRepos, baseline, kgServedTriples, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
     reviewers, reviewProcess, trustedReviewAuthors, retryPolicy, reviewFix, agentConfig } = cfg;
   const out: RunConfigV1 = { v, issue };
   const prices = copyModelPrices(cfg.modelPrices);
@@ -871,6 +874,7 @@ function pickKnownKeysWithModelSettingsResults(
   if (repoPromptFiles === "ignore") out.repoPromptFiles = "ignore";
   if (kgSourceRepo !== undefined) out.kgSourceRepo = kgSourceRepo;
   if (baseline !== undefined) out.baseline = baseline;
+  if (kgServedTriples !== undefined) out.kgServedTriples = kgServedTriples;
   if (kgBaseMode !== undefined) out.kgBaseMode = kgBaseMode;
   // A capability sign, not a setting: only the literal true is kept, never a truthy look-alike.
   if (cfg.callDetails === true) out.callDetails = true;

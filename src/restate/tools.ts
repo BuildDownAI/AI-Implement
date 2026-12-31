@@ -5,7 +5,7 @@ import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import { checkOpenRouterCosts } from "../openrouter-costs.js";
 import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
-import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
+import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgGraphLabel, pickKgRunProject } from "../kg-refresh-source.js";
 import { unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
 import { STAGE_NAMES } from "../agent-config.js";
@@ -332,16 +332,28 @@ export const getTenantHealth = tool(
       })),
     };
     const kgSourceRepo = kgRefreshRunRepo(readKgSourceRepo(process.env.KG_SOURCE_REPO));
-    const kgRefreshPreflight = kgSourceRepo
-      ? await runKgRefreshPreflight({
-          githubAppId: process.env.GITHUB_APP_ID ?? "",
-          githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
-          kgSourceRepo,
-          kgBaseMode: getBootKgRefreshSource()?.mode === "base",
-          dependencyTokenScope: Object.values(getMappings()).find(m => `${m.owner}/${m.repo}` === kgSourceRepo)?.dependencyTokenScope ?? undefined,
-          kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
-        })
-      : null;
+    const kgBaseMode = getBootKgRefreshSource()?.mode === "base";
+    // Base mode probes the project a refresh would pick; no project reports `null`, not a failure.
+    const basePicked = kgBaseMode ? pickKgRunProject(getMappings()) : null;
+    const kgRefreshPreflight = kgBaseMode
+      ? (basePicked
+        ? await runKgRefreshPreflight({
+            githubAppId: process.env.GITHUB_APP_ID ?? "",
+            githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
+            kgSourceRepo: `${basePicked.owner}/${basePicked.repo}`,
+            kgBaseMode: true,
+            kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+          })
+        : null)
+      : kgSourceRepo
+        ? await runKgRefreshPreflight({
+            githubAppId: process.env.GITHUB_APP_ID ?? "",
+            githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
+            kgSourceRepo,
+            kgBaseMode: false,
+            kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+          })
+        : null;
     const setupChecks = summarizeSetupChecks(await ctx.objectClient(SetupChecks, SETUP_CHECKS_KEY).get());
     const result = {
       runnerMode: { mode, source },
@@ -479,10 +491,12 @@ export const getProjectBinding = tool(
     // per-project, so every result shares the same kg object regardless of which project
     // (or how many) matched.
     const kgSourceRepo = kgRefreshRunRepo(readKgSourceRepo(process.env.KG_SOURCE_REPO));
+    // A base-mode orchestrator has no KG repository of a customer, so `sourceRepo` is null there.
+    const kgBaseMode = getBootKgRefreshSource()?.mode === "base";
     const kg = {
       present: kgSourceRepo !== null,
       orchestratorUrl: process.env.RUNNER_CALLBACK_BASE_URL || null,
-      sourceRepo: kgSourceRepo,
+      sourceRepo: kgBaseMode ? null : kgSourceRepo,
       baseRepo: getOrchestratorSettings().kgBaseRepo,
       searchTool: "kg_hybrid_search" as const,
     };
@@ -1703,6 +1717,13 @@ export const triggerKgRefreshTool = tool(
     }
     const hasMapping = await ctx.run("mapping", () => toolDeps.mappingExists());
     if (!hasMapping) {
+      if (getBootKgRefreshSource()?.mode === "base") {
+        return answer(422, {
+          error: "kg-no-projects",
+          precondition: "kg-no-projects",
+          detail: "add a project; the knowledge graph reads its repositories",
+        });
+      }
       return answer(422, {
         error: "kg-mapping-not-found",
         precondition: "kg-mapping-not-found",
@@ -2070,7 +2091,7 @@ export const setPipelineScheduleTool = tool(
 );
 
 export const GET_PIPELINE_SCHEDULE_DESCRIPTION =
-  "Returns a pipeline's schedule as { pipeline, schedule, nextOccurrence }. schedule is null when none was set, which means off; nextOccurrence is the next fire time (ISO), or null when the schedule is off. When no KG source repo is configured the answer carries available: false and a null schedule.";
+  "Returns a pipeline's schedule as { pipeline, schedule, nextOccurrence }. schedule is null when none was set and the pipeline has no default; nextOccurrence is the next fire time (ISO), or null when the schedule is off. When no KG source repo is configured the answer carries available: false and a null schedule.";
 
 export const getPipelineScheduleTool = tool(
   {
@@ -2975,28 +2996,26 @@ function kgGraphSourceError(error: string, message?: string): ToolResponse {
 
 export const setKgBaseSettingsTool = tool(
   {
-    description: "Store the base-mode KG code repository and graph label. Null or empty clears a value; omitted fields stay unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.",
-    input: z.object({ codeRepo: z.string().nullable().optional(), graphLabel: z.string().nullable().optional() }),
+    description: "Store the base-mode graph label. Null or empty clears it; an omitted field stays unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.",
+    input: z.object({ graphLabel: z.string().nullable().optional() }),
     role: "admin",
     operation: "write",
   },
   async (ctx, input): Promise<ToolResponse> => {
-    // Validate both fields before entering the write step: a bad label must not save a repo.
-    const codeRepo = input.args.codeRepo === undefined ? undefined : validateKgCodeRepo(input.args.codeRepo);
+    // Validate the label before entering the write step: a bad value must not be stored.
     const graphLabel = input.args.graphLabel === undefined ? undefined : validateKgGraphLabel(input.args.graphLabel);
     const result = await ctx.run("set-kg-base-settings", () => {
-      if (codeRepo !== undefined) setOrchestratorSetting("kgCodeRepo", codeRepo);
       if (graphLabel !== undefined) setOrchestratorSetting("kgGraphLabel", graphLabel);
       const rows = getOrchestratorSettings();
       const graph = getStardogValues();
       const base = { ...rows, kgNamespace: graph.namespace, kgGraphName: graph.graphName, kgStardogDb: graph.db };
       const source = resolveKgRefreshSource(process.env.KG_SOURCE_REPO, base);
       const bootSource = getBootKgRefreshSource() ?? { mode: "unavailable" as const, reason: "KG refresh source has not been initialized" };
-      const names = { kgCodeRepo: "kg_code_repo", kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
+      const names = { kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
       const missing = source.mode === "customer" ? [] : Object.entries(names).filter(([key]) => !base[key as keyof typeof names]?.trim()).map(([, name]) => name);
       return {
-        saved: codeRepo !== undefined || graphLabel !== undefined,
-        codeRepo: rows.kgCodeRepo, graphLabel: rows.kgGraphLabel, missing, bootSource,
+        saved: graphLabel !== undefined,
+        graphLabel: rows.kgGraphLabel, missing, bootSource,
         restartNeeded: source.mode !== "customer" && !isDeepStrictEqual(source, bootSource),
       };
     });

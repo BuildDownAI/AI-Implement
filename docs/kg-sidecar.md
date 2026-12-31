@@ -54,7 +54,7 @@ That requirement is a consequence of automating the deploy, and it is worth unde
 - **A read-only deploy key** on the knowledge-graph repository. The narrowest option — nothing else gains access — but it adds a secret to store and rotate, needs one per fork, and the clone would have to move from HTTPS to SSH.
 - **A personal access token.** Works immediately and widens nothing at the installation, but reintroduces a person-shaped credential that leaves when they do, which is the property automating the script was meant to remove.
 
-The App installation was chosen because it adds no new secret and keeps the per-deploy token scoped to a single repository. Its cost is that installation-*wide* tokens — the dependency-token vending path mints one — now reach the knowledge-graph repository too. That is bounded: the setting defaults to off per project, and a per-project repository list is already planned to replace the all-or-nothing scope. Revisit this if that plan changes.
+The App installation was chosen because it adds no new secret and keeps the per-deploy token scoped to a single repository. Its cost is that installation-*wide* tokens — the dependency-token vending path mints one — now reach the knowledge-graph repository too. That is bounded: the setting defaults to off per project (a base-mode KG refresh always gets the token, with no setting), and a per-project repository list is already planned to replace the all-or-nothing scope. Revisit this if that plan changes.
 
 The mount is declared `required=false`, so a customer build with no secret still succeeds — it logs `[kg] sidecar-less build` and produces a working orchestrator whose `/mcp` serves without the `kg_*` tools. That fail-soft behaviour is deliberate, and it is also the trap described below.
 
@@ -143,27 +143,36 @@ platform defaults to `https://app.stardog.run`, distinct from the console host;
 an empty `kg_stardog_run_console` uses `https://console.stardog.run`. There is no
 import-host environment variable; the row default is enough.
 
-The page's **Graph source** card sets the namespace and graph name, plus two
-rows seeded once by `KG_CODE_REPO` and `KG_GRAPH_LABEL`: `kg_code_repo` (an `owner/name` GitHub
-repository) and `kg_graph_label` (free text, at most 200 characters). Namespace
-and graph name use the shared `kg_namespace` and `kg_graph_name` rows;
+The page's **Graph source** card sets the namespace and graph name, plus one
+row seeded once by `KG_GRAPH_LABEL`: `kg_graph_label` (free text, at most 200
+characters). Namespace and graph name use the shared `kg_namespace` and
+`kg_graph_name` rows;
 `KG_NAMESPACE` seeds `kg_namespace` at first boot, and in token mode a stored
 graph name derives the Stardog dataset. The sidecar reads Namespace and Graph name when it
 starts. Select the graph source again, or restart the orchestrator, to apply a
-change to them. A change to KG code repo or Graph label applies at the next orchestrator restart.
-When no code repo row exists, boot first tries `KG_CODE_REPO`, then carries over
-`code_repo.slug` from the local image's `/app/kg/sources.yml`. Invalid or absent
-files and slugs are ignored. This carry-over must happen on a customer image
-before switching to a base image, where the file is absent. Existing rows,
-including empty rows, always win. In base mode an empty Graph label defaults to
-the code repository name (`owner/name` → `name`) without writing a label row.
-With `KG_SOURCE_REPO` set, refresh remains in customer mode and these rows are inert.
-The admin page and the admin MCP tool `set_kg_base_settings` both write these two rows.
+change to them.
+
+In password mode with a stored database, an empty or missing row gets a default
+from the database name: the graph name is the database name, and the namespace is
+`https://kg.builddown.ai/<database>/`. A stored row wins. A database name that
+does not pass the graph name rule gives no default graph name. The default is
+applied when the value is read and is not written to the `settings` table; the
+KG page shows it, so a Save on the page stores it. A stored default does not
+follow a later change of the database name: clear both fields and save to get the
+new defaults. Token mode, or an empty database, has no default.
+
+A change to the Graph label applies when the next refresh builds its envelope, with
+no orchestrator restart.
+An existing label row, including an empty row, always wins over the
+`KG_GRAPH_LABEL` seed. In base mode an empty Graph label defaults to the graph
+name (`kg_graph_name`) without writing a label row.
+With `KG_SOURCE_REPO` set, refresh remains in customer mode and this row is inert.
+The admin page and the admin MCP tool `set_kg_base_settings` both write this row.
 Through `/mcp`, an admin can call `set_kg_base_settings` with
-`{ "codeRepo": "owner/repo", "graphLabel": "My knowledge graph" }`.
-Omit either argument to preserve it; send `null` or an empty string to clear it.
-An empty argument object reads the settings without writing. Both values are
-validated before either is saved, using the same validators as the admin page.
+`{ "graphLabel": "My knowledge graph" }`.
+Omit the argument to preserve it; send `null` or an empty string to clear it.
+An empty argument object reads the settings without writing. The value is
+validated before it is saved, using the same validator as the admin page.
 The response includes `restartNeeded`, comparing the resolved configuration with
 the source captured at boot, and `missing`, listing absent base values. Customer
 mode (`KG_SOURCE_REPO`) takes precedence and reports no base-settings restart
@@ -173,7 +182,8 @@ database are outside this tool's write scope.
 Names accept letters, digits, underscores and hyphens, beginning with a letter
 or digit; namespaces and endpoint/console/platform values must be absolute
 HTTP(S) URLs without userinfo. Empty fields clear their rows, and partial updates
-preserve omitted fields.
+preserve omitted fields. In password mode a cleared Namespace or Graph name row
+reads as its default.
 
 The image decides the graph source, and `isRemoteKgStore()` is the one test of it:
 true with the `/app/kg/.base-only` marker, false without it, whatever the stored
@@ -193,7 +203,8 @@ query, the save and the restart — so no query is billed and nothing changes. O
 `kg_query/stardog_search.py`. Deploy an orchestrator image built from a newer base
 KG repository. That refusal also runs before checking values or billing a query.
 Missing Database, Namespace or credential (a stored token or password mode)
-returns `stardog-values-missing` with “Enter
+returns `stardog-values-missing` (in password mode the Namespace has a default,
+so a stored database is enough) with “Enter
 Database, Namespace and the token, then save.” A source change is a deploy of the
 other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
 
@@ -233,7 +244,8 @@ then admitted. With no refresh rail configured (`kgRefreshToolDeps` is null) the
 switch uses one fixed `KgRepo` key so two switches still cannot overlap.
 
 When the effective source is a remote store (`isRemoteKgStore()`), the served
-namespace is the stored `kg_namespace` row — the same value `stardogChildEnv`
+namespace is the stored `kg_namespace` row, or in password mode the default from
+the database name when that row is empty — the same value `stardogChildEnv`
 gives the sidecar child — even when `KG_NAMESPACE` disagrees or is unset and the
 image has no `sources.yml`. A local sidecar graph keeps the `KG_NAMESPACE`, then
 `sources.yml`, order.

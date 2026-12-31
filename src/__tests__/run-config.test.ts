@@ -58,6 +58,13 @@ describe("run-config envelope", () => {
     const min: RunConfigV1 = { v: 1, issue: { id: "i", identifier: "AII-2", title: "t", description: "" } };
     expect(decodeRunConfig(encodeRunConfig(min))).toEqual(min);
   });
+  it("keeps kgServedTriples through the parse, including 0", () => {
+    const base: RunConfigV1 = { v: 1, issue: { id: "i", identifier: "AII-2", title: "t", description: "" } };
+    // The parse drops an unknown key, so this fails if the field is missing from the known-key list.
+    expect(decodeRunConfig(encodeRunConfig({ ...base, kgServedTriples: 0 })).kgServedTriples).toBe(0);
+    expect(decodeRunConfig(encodeRunConfig({ ...base, kgServedTriples: 1234 })).kgServedTriples).toBe(1234);
+    expect(decodeRunConfig(encodeRunConfig(base))).not.toHaveProperty("kgServedTriples");
+  });
 
   /** `encodeRunConfig` drops an unknown model-settings key, so raw-write it after encoding. */
   const rawWithModelSettings = (modelSettings: unknown, extra: Record<string, unknown> = {}): string => {

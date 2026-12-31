@@ -141,7 +141,6 @@ export interface KgPreflightInput {
    */
   kgBaseRepo?: string | null;
   kgBaseMode?: boolean;
-  dependencyTokenScope?: "installation";
   mintToken?: typeof getScopedInstallationToken;
   fetchTarball?: typeof fetchRepoTarball;
   fetchDefaultBranch?: (token: string, owner: string, repo: string) => Promise<string>;
@@ -374,10 +373,6 @@ export async function runKgRefreshPreflight(input: KgPreflightInput): Promise<Pr
   const results: Array<{ repo: string; grant: string; ok: boolean; status: number; hint?: string }> = [];
 
   if (input.kgBaseMode) {
-    if (input.dependencyTokenScope !== "installation") {
-      return { ok: false, checkedAt, results: [{ repo: kgRepoSlug, grant: "base-mode-needs-installation-scope", ok: false, status: 0,
-        hint: "set Dependency Token Scope to `installation` on the code repo's project" }] };
-    }
     try {
       const { token } = await mintTokenFn(input.githubAppId, input.githubAppPrivateKey, repo.owner, {
         permissions: { contents: "read", pull_requests: "read" },

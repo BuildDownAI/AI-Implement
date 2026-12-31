@@ -44,9 +44,11 @@ records the commit in `/app/kg/.base-commit`, and `.base-only` marks this mode.
 The tar is removed, and the common start script and venv steps apply.
 
 The marker names the image's graph source: it *is* the remote store. Startup logs
-the base commit and starts the sidecar only with a stored database, a stored
+the base commit and starts the sidecar only with a stored database, a
 namespace, and a credential: a decryptable token or
-[password mode](kg-sidecar.md#serving-from-a-remote-store). Without those values,
+[password mode](kg-sidecar.md#serving-from-a-remote-store). In token mode the
+namespace must be stored; in password mode an empty one defaults from the
+database name. Without those values,
 no sidecar starts or gets probed, and `/mcp` has no KG tools. First boot seeds the database, endpoint, console,
 namespace, and encrypted token from the environment; no variable or stored row
 selects the source, only the image. Stored values govern subsequent starts; the
@@ -349,14 +351,16 @@ dispatched a runner and received no callback within the TTL self-heals at the ne
 
 ### Decision gate (AII-1248)
 
-Base refresh guards compare numeric logical-part counts against the envelope baseline from `KgRepo`, without git. Reports identify `baseline: KgRepo <at>`, `baseline: none`, or the customer clone SHA. Missing parts refuse; counts below 50% hold, as does any issue/comment shrink when issues were fetched. No baseline holds as `no-baseline`. Failed or skipped teams have unknown served counts (-1), blocking accept for every base hold cause. Customer refreshes retain the cloned HEAD guard.
+Base refresh guards compare numeric logical-part counts against the envelope baseline from `KgRepo`, without git. Reports identify `baseline: KgRepo <at>`, `baseline: none`, or the customer clone SHA. Missing parts refuse; counts below 50% hold, as does any issue/comment shrink when issues were fetched. With no baseline the run has nothing stored to compare with, so the target database decides (AII-2639): the orchestrator counts the triples the database already serves and puts the number in the envelope, and a live run holds as `no-baseline` when that number is greater than 0. A database with no triples (count 0, or no count sent) is a genuine first load and publishes, so a new orchestrator needs no decision. A failed or skipped tracker team holds first, as `tracker-missing`; a failed non-tracker source holds as `source-failed`, and one that meets an existing hold keeps that hold's cause, appends its detail and blocks Accept. Failed or skipped teams have unknown served counts (-1), blocking accept for every base hold cause. Customer refreshes retain the cloned HEAD guard.
 
-A snapshot shrink, or a refresh that could not read tracker data, is one decision inside the same run,
-not a failed run and a second ingest. The `held` state carries a `cause`: `shrink` (a content-shrink
-rule fired) or `tracker-missing` (`kg-tracker-data` reported `fetched: false` while the cloned snapshot
-has `issue.nt` or `comment.nt`). A `tracker-missing` PR body starts with a warning line naming the
-failed teams, and `held.failedTeams` lists them. The KG Pipelines page shows `held.cause` and
-`held.failedTeams` in the current-run card, and the Accept prompt names the cause.
+A snapshot shrink, a refresh that could not read tracker data, or a replacement with no baseline is
+one decision inside the same run, not a failed run and a second ingest. The `held` state carries a
+`cause`: `shrink` (a content-shrink rule fired), `tracker-missing` (`kg-tracker-data` reported
+`fetched: false` while the cloned snapshot has `issue.nt` or `comment.nt`), `source-failed` (a
+non-tracker source failed), or `no-baseline` (the database already holds triples and no earlier load
+is stored). A `tracker-missing` PR body starts with a warning line naming the failed teams, and
+`held.failedTeams` lists them. The KG Pipelines page shows `held.cause` and `held.failedTeams` in the
+current-run card, and its `Why` line explains the cause.
 
 A skipped (404, no mapping) or failed tracker team is judged by what the served snapshot already holds
 (AII-1471). `kg-snapshot-push` counts that team's issues in the **cloned** `snapshot/parts/issue.nt`
@@ -789,7 +793,7 @@ carry it; other failures send none. A runner that predates the field sends none 
 
 ### Held-verdict plumbing (AII-1253, AII-1264)
 
-The run envelope carries one guard-related flag, `kgDryRun`, and it is set only by the KG-repo PR
+The run envelope carries the guard-related dry-run flag, `kgDryRun`, and it is set only by the KG-repo PR
 check: `buildKgRefreshRunConfig` writes `kgDryRun: true` (the pattern `kgSourceRepo` and
 `kgSourceRef` follow), and `resolveKgRefreshInputs` in `kg-refresh-run.ts` decodes it, OR'd with the
 `AI_IMPLEMENT_KG_DRY_RUN` env var so the dev harness's `--phase kg-refresh` path (which sets the env
@@ -896,7 +900,7 @@ any other phase or a missing/invalid token receives `403 Unauthorized` with no d
 The orchestrator performs all external writes with its own credentials; the runner receives only the
 requested data.
 
-**Code-repo in the workspace (AII-564, child 1).** Both run tokens for a kg-refresh dispatch are minted with the team key of the KG source repo's own project mapping (the mapping whose `owner/repo` equals `kgSourceRepo`), so the dependency-token endpoint can locate that mapping and check its `dependencyTokenScope` setting; if the mapping has `dependencyTokenScope = "installation"`, the endpoint vends the token and activates
+**Code-repo in the workspace (AII-564, child 1).** Both run tokens for a kg-refresh dispatch are minted with the team key of the KG source repo's own project mapping (the mapping whose `owner/repo` equals `kgSourceRepo`), so the dependency-token endpoint can locate that mapping and check its `dependencyTokenScope` setting; in base mode they carry the team key of the picked project, and the endpoint vends to a `kg-refresh` run token without checking that setting. In base mode, or if the customer mapping has `dependencyTokenScope = "installation"`, the endpoint vends the token and the envelope activates
 the `dependency-auth` step, which mints an installation-wide `contents: read` token and installs
 it as a git credential helper (the existing dependency-auth mechanism — no new token kind). A
 `clone-code-repo` step (type: `clone`) then reads the `code_repo: owner/repo` field from

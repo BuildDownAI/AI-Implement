@@ -76,6 +76,7 @@ import type { PreflightCheckResult, RefreshOutcome } from "../kg-refresh.js";
 import type { KgRefreshToolDeps } from "../restate/kg-refresh-production.js";
 import { getMappings, mappingRowExists, type RepoMapping } from "../config.js";
 import { setOrchestratorSetting } from "../orchestrator-settings.js";
+import { resolveKgRefreshSource, setBootKgRefreshSource } from "../kg-refresh-source.js";
 import { initSettingsTable } from "../runner-mode.js";
 import { FLY_MACHINE_PROFILE_DEFAULTS, mergeProfile, type FlyMachineProfileConfig } from "../restate/fly-machine-profile.js";
 import { initLogTable } from "../log.js";
@@ -126,6 +127,11 @@ vi.mock("../config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../config.js")>()),
   getMappings: vi.fn(),
   mappingRowExists: vi.fn(() => false),
+}));
+const { runKgRefreshPreflightMock } = vi.hoisted(() => ({ runKgRefreshPreflightMock: vi.fn() }));
+vi.mock("../kg-refresh.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../kg-refresh.js")>()),
+  runKgRefreshPreflight: (...args: unknown[]) => runKgRefreshPreflightMock(...args),
 }));
 
 // The six non-kg-refresh writes call these action functions verbatim (AII-713) — mocked
@@ -1798,6 +1804,50 @@ describe("get_tenant_health stageAgents", () => {
   });
 });
 
+describe("get_tenant_health base-mode preflight", () => {
+  let tools: typeof import("../restate/tools.js");
+  let source: typeof import("../kg-refresh-source.js");
+
+  beforeEach(async () => {
+    ({ tools, source } = (await testDb({ modules: {
+      tools: () => import("../restate/tools.js"),
+      source: () => import("../kg-refresh-source.js"),
+    } })).modules);
+    runKgRefreshPreflightMock.mockReset();
+  });
+  afterEach(() => {
+    source.setBootKgRefreshSource(undefined as never);
+    runKgRefreshPreflightMock.mockReset();
+  });
+
+  const health = async () => JSON.parse((await tools.getTenantHealth(fakeContext("get_tenant_health"), { caller: SYSTEM_ADMIN, args: {} })).content[0].text);
+  const baseBoot = () => source.setBootKgRefreshSource(
+    source.resolveKgRefreshSource(null, { kgNamespace: "https://kg.example/", kgGraphName: "graph", kgStardogDb: "db" }),
+  );
+
+  it("reports null with no project, without running a preflight", async () => {
+    vi.mocked(getMappings).mockReturnValue({});
+    baseBoot();
+    expect((await health()).kgRefreshPreflight).toBeNull();
+    expect(runKgRefreshPreflightMock).not.toHaveBeenCalled();
+  });
+
+  it("probes the picked project's repo and passes no dependency scope", async () => {
+    vi.mocked(getMappings).mockReturnValue({
+      B: makeMapping({ owner: "acme", repo: "x" }),
+      A: makeMapping({ owner: "acme", repo: "y" }),
+      C: makeMapping({ owner: "other", repo: "z" }),
+    });
+    runKgRefreshPreflightMock.mockResolvedValue(PREFLIGHT_OK);
+    baseBoot();
+    expect((await health()).kgRefreshPreflight).toEqual(PREFLIGHT_OK);
+    expect(runKgRefreshPreflightMock).toHaveBeenCalledWith(expect.objectContaining({
+      kgSourceRepo: "acme/y", kgBaseMode: true,
+    }));
+    expect(runKgRefreshPreflightMock.mock.calls[0]![0]).not.toHaveProperty("dependencyTokenScope");
+  });
+});
+
 // ---- get_tenant_health's restate field (AII-807): reports the shared status contract
 // (src/restate/status.ts, AII-773) the same way GET / does — same source of truth, no
 // second copy of sidecar/registration state.
@@ -2044,6 +2094,17 @@ describe("get_project_binding (AII-715)", () => {
     });
   });
 
+  it("reports base mode as present with no source repo", async () => {
+    vi.mocked(getMappings).mockReturnValue({ BDS: fixtureMapping() });
+    setBootKgRefreshSource(resolveKgRefreshSource(null, { kgNamespace: "https://kg.example/", kgGraphName: "graph", kgStardogDb: "db" }));
+    try {
+      const result = await getProjectBinding(fakeContext("get_project_binding"), { caller: system, args: { team: "BDS" } });
+      expect(JSON.parse(result.content[0].text).kg).toMatchObject({ present: true, sourceRepo: null });
+    } finally {
+      setBootKgRefreshSource(undefined as never);
+    }
+  });
+
   it("returns the resolved reviewProcess in the single and list shapes", async () => {
     (getMappings as ReturnType<typeof vi.fn>).mockReturnValue({
       BDS: fixtureMapping({ reviewProcess: "claude-code-review" }),
@@ -2226,6 +2287,24 @@ describe("migrated write handlers (AII-713)", () => {
           detail: "no project mapping found for kgSourceRepo=org/kg — add it at /admin and set dependencyTokenScope=installation",
         },
       });
+    });
+
+    it("answers 422 kg-no-projects in base mode when no project exists, and dispatches nothing", async () => {
+      setBootKgRefreshSource(resolveKgRefreshSource(null, { kgNamespace: "https://kg.example/", kgGraphName: "graph", kgStardogDb: "db" }));
+      try {
+        setKgRefreshToolDeps(kgToolDeps({ mappingExists: () => false, freeBytes: () => 0 }));
+        expect(answer(await call())).toEqual({
+          status: 422,
+          body: {
+            error: "kg-no-projects",
+            precondition: "kg-no-projects",
+            detail: "add a project; the knowledge graph reads its repositories",
+          },
+        });
+        expect(trigger).not.toHaveBeenCalled();
+      } finally {
+        setBootKgRefreshSource(undefined as never);
+      }
     });
 
     it("answers 507 insufficient-storage before the preflight", async () => {
@@ -4948,9 +5027,15 @@ describe("set_kg_base_settings", () => {
   let api: typeof import("../restate/tools.js");
   let source: typeof import("../kg-refresh-source.js");
   let settings: typeof import("../orchestrator-settings.js");
-  const invoke = (args: { codeRepo?: string | null; graphLabel?: string | null }, role: "admin" | "user" = "admin") =>
+  const invoke = (args: { graphLabel?: string | null }, role: "admin" | "user" = "admin") =>
     api.setKgBaseSettingsTool(fakeContext("set_kg_base_settings"), { caller: { ...caller, role }, args });
   const read = async (args = {}) => JSON.parse((await invoke(args)).content[0].text);
+  // The SDK attaches its handler options with a private symbol; the same seam as invokeModelTool.
+  const options = (handler: Function) => (Object.getOwnPropertySymbols(handler)
+    .map(symbol => (handler as unknown as Record<symbol, unknown>)[symbol])
+    .find(value => typeof value === "object" && value !== null && "options" in value) as {
+      options: { description: string; input: { jsonSchema: { properties: { args: { properties: Record<string, unknown> } } } } };
+    }).options;
   beforeEach(async () => {
     const fixture = await testDb({ modules: {
       api: () => import("../restate/tools.js"), source: () => import("../kg-refresh-source.js"),
@@ -4962,50 +5047,62 @@ describe("set_kg_base_settings", () => {
     source.setBootKgRefreshSource(source.resolveKgRefreshSource(null, {}));
   });
   afterEach(() => vi.unstubAllEnvs());
-  it("reads without writes, preserves omitted values and clears supplied values", async () => {
-    const setter = vi.spyOn(settings, "setOrchestratorSetting");
-    expect(await read()).toMatchObject({ saved: false, codeRepo: null, graphLabel: null,
-      missing: ["kg_code_repo", "kg_namespace", "kg_graph_name", "kg_stardog_db"], restartNeeded: false });
-    expect(setter).not.toHaveBeenCalled();
-    expect(await read({ codeRepo: " owner/name ", graphLabel: " Label " })).toMatchObject({ saved: true, codeRepo: "owner/name", graphLabel: "Label" });
-    expect(await read({ graphLabel: "x" })).toMatchObject({ codeRepo: "owner/name", graphLabel: "x" });
-    expect(settings.getOrchestratorSettings()).toMatchObject({ kgCodeRepo: "owner/name", kgGraphLabel: "x" });
-    expect(await read({ codeRepo: null, graphLabel: "" })).toMatchObject({ codeRepo: null, graphLabel: null });
+  it("declares the issue's description and a graphLabel-only input", () => {
+    const opts = options(api.setKgBaseSettingsTool);
+    expect(opts.description).toBe("Store the base-mode graph label. Null or empty clears it; an omitted field stays unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.");
+    expect(Object.keys(opts.input.jsonSchema.properties.args.properties)).toEqual(["graphLabel"]);
   });
-  it.each([{ codeRepo: "bad", graphLabel: "valid" }, ...["x".repeat(201), "\ntext", "text\x7f"].map(graphLabel => ({ codeRepo: "owner/name", graphLabel }))])("rejects all fields before writing: %j", async args => {
-    const result = await invoke(args);
+  it("reads without writes, preserves an omitted value and clears a supplied value", async () => {
+    const setter = vi.spyOn(settings, "setOrchestratorSetting");
+    expect(await read()).toMatchObject({ saved: false, graphLabel: null,
+      missing: ["kg_namespace", "kg_graph_name", "kg_stardog_db"], restartNeeded: false });
+    expect(await read()).not.toHaveProperty("codeRepo");
+    expect(setter).not.toHaveBeenCalled();
+    expect(await read({ graphLabel: " Label " })).toMatchObject({ saved: true, graphLabel: "Label" });
+    expect(await read({})).toMatchObject({ saved: false, graphLabel: "Label" });
+    expect(settings.getOrchestratorSettings()).toMatchObject({ kgGraphLabel: "Label" });
+    expect(await read({ graphLabel: "" })).toMatchObject({ graphLabel: null });
+  });
+  it.each(["x".repeat(201), "\ntext", "text\x7f"])("rejects a bad label before writing: %j", async graphLabel => {
+    const result = await invoke({ graphLabel });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain(args.codeRepo === "bad" ? "kg_code_repo" : "kg_graph_label");
-    expect(await read()).toMatchObject({ codeRepo: null, graphLabel: null });
+    expect(result.content[0].text).toContain("kg_graph_label");
+    expect(await read()).toMatchObject({ graphLabel: null });
   });
   it("reports complete sources, unchanged boot identity and customer mode", async () => {
     const graph = await import("../kg-graph-source.js");
     graph.setStardogValues({ namespace: "https://example.org/", graphName: "graph", db: "db" });
     const boot = source.getBootKgRefreshSource();
-    expect(await read({ codeRepo: "owner/name", graphLabel: "x".repeat(200) })).toMatchObject({ missing: [], restartNeeded: true, bootSource: boot });
+    expect(await read({ graphLabel: "x".repeat(200) })).toMatchObject({ missing: [], restartNeeded: true, bootSource: boot });
     expect(source.getBootKgRefreshSource()).toEqual(boot);
     source.setBootKgRefreshSource(source.resolveKgRefreshSource(null, { ...settings.getOrchestratorSettings(), kgNamespace: "https://example.org/", kgGraphName: "graph", kgStardogDb: "db" }));
     expect(await read()).toMatchObject({ restartNeeded: false });
-    expect(await read({ graphLabel: "changed" })).toMatchObject({ restartNeeded: true });
+    // The label is read when the envelope is built, so a label change needs no restart.
+    expect(await read({ graphLabel: "changed" })).toMatchObject({ restartNeeded: false });
+    // A required value still needs one.
+    const graphRow = await import("../kg-graph-source.js");
+    graphRow.setStardogValues({ namespace: "https://changed.example.org/" });
+    expect(await read()).toMatchObject({ restartNeeded: true });
+    graphRow.setStardogValues({ namespace: "https://example.org/" });
     vi.stubEnv("KG_SOURCE_REPO", "customer/repo");
-    expect(await read({ codeRepo: null })).toMatchObject({ missing: [], restartNeeded: false });
+    expect(await read()).toMatchObject({ missing: [], restartNeeded: false });
   });
   it("refuses a user", async () => {
-    expect((await invoke({ codeRepo: "owner/name" }, "user")).isError).toBe(true);
-    expect((await read()).codeRepo).toBeNull();
+    expect((await invoke({ graphLabel: "Base graph" }, "user")).isError).toBe(true);
+    expect((await read()).graphLabel).toBeNull();
   });
-  it("changes only the two base rows and leaves the running source unchanged", async () => {
+  it("changes only the base row and leaves the running source unchanged", async () => {
     const graph = await import("../kg-graph-source.js");
     graph.setStardogValues({ namespace: "https://example.org/", graphName: "graph", db: "db" });
     const before = graph.getStardogValues();
     const boot = source.getBootKgRefreshSource();
     const setter = vi.spyOn(settings, "setOrchestratorSetting");
 
-    expect(await read({ codeRepo: "owner/base", graphLabel: "Base graph" })).toMatchObject({
+    expect(await read({ graphLabel: "Base graph" })).toMatchObject({
       saved: true, missing: [], restartNeeded: true,
     });
 
-    expect(setter.mock.calls).toEqual([["kgCodeRepo", "owner/base"], ["kgGraphLabel", "Base graph"]]);
+    expect(setter.mock.calls).toEqual([["kgGraphLabel", "Base graph"]]);
     expect(graph.getStardogValues()).toEqual(before);
     expect(source.getBootKgRefreshSource()).toEqual(boot);
   });
