@@ -1005,6 +1005,31 @@ describe("stored graph configuration", () => {
     } finally { await sidecar.stop(); }
   });
 
+  it("base-only starts in password mode with no stored namespace, serving the default from the database name", async () => {
+    const { modules: { kg, sidecar: module } } = await storedFixture();
+    vi.stubEnv("KG_STARDOG_ENDPOINT", "https://stardog.example");
+    vi.stubEnv("KG_STARDOG_USER", "kg-user");
+    vi.stubEnv("KG_STARDOG_PASSWORD", "password-sentinel");
+    kg.setStardogValues({ db: "bd-kg-7" });
+    const kgDir = makeKgDir();
+    touch(join(kgDir, ".base-only"));
+    writeScript(join(kgDir, "start.sh"), "sleep 60");
+    let env: NodeJS.ProcessEnv | undefined;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const sidecar = new module.KgSidecar({ kgDir }, {
+      httpGet: async () => true,
+      spawn: (cmd, args, opts) => {
+        env = (opts as { env: NodeJS.ProcessEnv }).env;
+        return testSpawn(cmd, args, opts);
+      },
+    });
+    try {
+      await sidecar.start();
+      expect(env?.KG_NAMESPACE).toBe("https://kg.builddown.ai/bd-kg-7/");
+      expect(await module.getServedNamespace(kgDir, testDir("kg-sidecar"))).toBe(env?.KG_NAMESPACE);
+    } finally { await sidecar.stop(); }
+  });
+
   it.each(["db", "namespace", "token", "unreadable"] as const)("base-only skips spawn and probing without %s", async (missing) => {
     const { modules: { kg, sidecar: module } } = await storedFixture();
     kg.setStardogValues({

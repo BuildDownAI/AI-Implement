@@ -2815,6 +2815,27 @@ describe("admin settings", () => {
       });
     });
 
+    it("GET /api/settings returns the password-mode defaults, and saving them back stores them unchanged", async () => {
+      vi.stubEnv("KG_STARDOG_ENDPOINT", "https://stardog.example");
+      vi.stubEnv("KG_STARDOG_USER", "kg-user");
+      vi.stubEnv("KG_STARDOG_PASSWORD", "password-sentinel");
+      try {
+        const token = await login("secret");
+        await request("/api/settings", "POST", "secret", { kg_stardog_db: "bd-kg-7" } as never, token);
+        const defaults = { kg_namespace: "https://kg.builddown.ai/bd-kg-7/", kg_graph_name: "bd-kg-7" };
+        expect(await getSettings(token)).toMatchObject(defaults);
+        const res = await request("/api/settings", "POST", "secret", defaults as never, token);
+        expect(res.statusCode).toBe(200);
+        const rows = dedup.getDb().prepare("SELECT key, value FROM settings WHERE key IN ('kg_namespace', 'kg_graph_name') ORDER BY key").all();
+        expect(rows).toEqual([
+          { key: "kg_graph_name", value: defaults.kg_graph_name },
+          { key: "kg_namespace", value: defaults.kg_namespace },
+        ]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it.each([
       ["kg_namespace", "not-a-url"],
       ["kg_namespace", "javascript:alert(1)"],

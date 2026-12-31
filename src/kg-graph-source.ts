@@ -9,6 +9,8 @@ export const KG_GRAPH_NAME_SETTING_KEY = "kg_graph_name";
 export const KG_STARDOG_RUN_TOKEN_HANDLED_SETTING_KEY = "kg_stardog_run_token_handled";
 export { STARDOG_RUN_TOKEN_REF };
 export const DEFAULT_STARDOG_RUN_PLATFORM = "https://app.stardog.run";
+const DEFAULT_NAMESPACE_BASE = "https://kg.builddown.ai/";
+const GRAPH_NAME_RULE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 export type KgGraphSource = "sidecar" | "stardog_run";
 
 const keys = {
@@ -82,13 +84,16 @@ export function getStardogPassword(): string | undefined {
 export function getStardogValues(): StardogValues {
   const { endpoint, user, passwordMode } = passwordLogin();
   const tokenSet = token() !== undefined;
+  const db = read(keys.db);
+  // Password mode only: in token mode stardogDataset() derives the dataset from the stored graph name.
+  const defaultDb = passwordMode ? db : "";
   return {
-    db: read(keys.db),
+    db,
     runEndpoint: read(keys.runEndpoint),
     runConsole: read(keys.runConsole),
     runPlatform: read(keys.runPlatform) || DEFAULT_STARDOG_RUN_PLATFORM,
-    namespace: read(keys.namespace),
-    graphName: read(keys.graphName),
+    namespace: read(keys.namespace) || (defaultDb && `${DEFAULT_NAMESPACE_BASE}${defaultDb}/`),
+    graphName: read(keys.graphName) || (GRAPH_NAME_RULE.test(defaultDb) ? defaultDb : ""),
     tokenSet,
     endpoint,
     user,
@@ -102,7 +107,7 @@ function validate(field: keyof typeof keys, value: string): void {
     throw new Error(`Invalid Stardog field: ${field}`);
   }
   if (!value) return;
-  if (field === "graphName" && !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(value)) {
+  if (field === "graphName" && !GRAPH_NAME_RULE.test(value)) {
     throw new Error("Invalid KG graph name");
   }
   if (["runEndpoint", "runConsole", "runPlatform", "namespace"].includes(field)) {

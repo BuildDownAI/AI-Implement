@@ -150,7 +150,18 @@ and graph name use the shared `kg_namespace` and `kg_graph_name` rows;
 `KG_NAMESPACE` seeds `kg_namespace` at first boot, and in token mode a stored
 graph name derives the Stardog dataset. The sidecar reads Namespace and Graph name when it
 starts. Select the graph source again, or restart the orchestrator, to apply a
-change to them. A change to KG code repo or Graph label applies at the next orchestrator restart.
+change to them.
+
+In password mode with a stored database, an empty or missing row gets a default
+from the database name: the graph name is the database name, and the namespace is
+`https://kg.builddown.ai/<database>/`. A stored row wins. A database name that
+does not pass the graph name rule gives no default graph name. The default is
+applied when the value is read and is not written to the `settings` table; the
+KG page shows it, so a Save on the page stores it. A stored default does not
+follow a later change of the database name: clear both fields and save to get the
+new defaults. Token mode, or an empty database, has no default.
+
+A change to KG code repo or Graph label applies at the next orchestrator restart.
 When no code repo row exists, boot first tries `KG_CODE_REPO`, then carries over
 `code_repo.slug` from the local image's `/app/kg/sources.yml`. Invalid or absent
 files and slugs are ignored. This carry-over must happen on a customer image
@@ -173,7 +184,8 @@ database are outside this tool's write scope.
 Names accept letters, digits, underscores and hyphens, beginning with a letter
 or digit; namespaces and endpoint/console/platform values must be absolute
 HTTP(S) URLs without userinfo. Empty fields clear their rows, and partial updates
-preserve omitted fields.
+preserve omitted fields. In password mode a cleared Namespace or Graph name row
+reads as its default.
 
 The image decides the graph source, and `isRemoteKgStore()` is the one test of it:
 true with the `/app/kg/.base-only` marker, false without it, whatever the stored
@@ -193,7 +205,8 @@ query, the save and the restart — so no query is billed and nothing changes. O
 `kg_query/stardog_search.py`. Deploy an orchestrator image built from a newer base
 KG repository. That refusal also runs before checking values or billing a query.
 Missing Database, Namespace or credential (a stored token or password mode)
-returns `stardog-values-missing` with “Enter
+returns `stardog-values-missing` (in password mode the Namespace has a default,
+so a stored database is enough) with “Enter
 Database, Namespace and the token, then save.” A source change is a deploy of the
 other image; see [kg-architecture.md](kg-architecture.md#graph-source-types).
 
@@ -233,7 +246,8 @@ then admitted. With no refresh rail configured (`kgRefreshToolDeps` is null) the
 switch uses one fixed `KgRepo` key so two switches still cannot overlap.
 
 When the effective source is a remote store (`isRemoteKgStore()`), the served
-namespace is the stored `kg_namespace` row — the same value `stardogChildEnv`
+namespace is the stored `kg_namespace` row, or in password mode the default from
+the database name when that row is empty — the same value `stardogChildEnv`
 gives the sidecar child — even when `KG_NAMESPACE` disagrees or is unset and the
 image has no `sources.yml`. A local sidecar graph keeps the `KG_NAMESPACE`, then
 `sources.yml`, order.
