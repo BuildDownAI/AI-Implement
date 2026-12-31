@@ -675,7 +675,7 @@ Compile-time guards will surface every switch statement that needs a new case.
 Do not include `prNumber`, `baseBranch`, `branchPrefix`, `profiles`, `planningContext`, or `groupingParent`. Include only `v`, `issue` (with the synthetic id/identifier), `runnerPhase`, and whatever data the runner needs via the envelope.
 
 **4. Mint the required run token(s)**
-Always mint a result token (`audience: "result"`, `mappingTeamKey: ""`) and set `ttlSeconds` to the TTL you will enforce. A kg-refresh run also mints a `publication` token bound to the KG source repo; a run kind with no repository to publish to does not mint one.
+Always mint a result token (`audience: "result"`, `mappingTeamKey: ""`) and set `ttlSeconds` to the TTL you will enforce. A kg-refresh run also mints a `publication` token bound to the run's repository — the customer KG source repo, or in base mode the picked project (§6); a run kind with no repository to publish to does not mint one.
 
 If your run kind needs to call any orchestrator vending endpoint — analogous to `POST /api/runner/kg-tracker-data` — those endpoints verify `audience = "progress"`. You must also mint a progress token and pass it as `RUN_PROGRESS_TOKEN` in `extraEnv` when building the machine config:
 
