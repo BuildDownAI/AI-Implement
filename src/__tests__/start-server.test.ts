@@ -13,7 +13,7 @@ import type * as StatusModule from "../restate/status.js";
 import type * as TokensModule from "../runner-tokens.js";
 import type { SetupCheckResult } from "../setup-checks/contract.js";
 import type { SetupCheckRun } from "../setup-checks/index.js";
-import { makeAppConfig, makeProvider, makeRegistry } from "./helpers/builders.js";
+import { makeAppConfig, makeAppPrivateKey, makeMapping, makeProvider, makeRegistry } from "./helpers/builders.js";
 import { fakeFetch, type Routes } from "./helpers/fake-fetch.js";
 import { testDb } from "./helpers/test-db.js";
 
@@ -179,6 +179,30 @@ describe("while Restate cannot serve", () => {
       body: { error: "kg_refresh_enqueue_failed", status: "unavailable" },
       calls: [],
     });
+  });
+});
+
+describe("the dependency token route", () => {
+  const SECRET = "runner-token-secret";
+  const base = { kgNamespace: "https://kg.example/", kgGraphName: "graph", kgStardogDb: "database" };
+
+  // A customer boot source is a KG_SOURCE_REPO; base mode has none.
+  it.each([
+    { mode: "base", kgSourceRepo: null, status: 200 },
+    { mode: "customer", kgSourceRepo: "acme/kg", status: 403 },
+  ])("answers $status to a kg-refresh token for a project with no scope under a $mode boot source", async ({ kgSourceRepo, status: expected }) => {
+    fakeFetch({
+      "GET /orgs/acme/installation": { json: { id: 1, repository_selection: "all", permissions: { contents: "read", pull_requests: "read" } } },
+      "POST /app/installations/1/access_tokens": { status: 201, json: { token: "ghs_dep", expires_at: "2099-01-01T00:00:00Z" } },
+    }).install();
+    (await import("../config.js")).upsertMapping("ENG", makeMapping({ owner: "acme", dependencyTokenScope: null }));
+    const source = await import("../kg-refresh-source.js");
+    const url = await serve({ runnerTokenSecret: SECRET, githubAppPrivateKey: makeAppPrivateKey() });
+    // Set after the server starts: the route reads the boot source for each request.
+    source.setBootKgRefreshSource(source.resolveKgRefreshSource(kgSourceRepo, base));
+    const { token } = tokens.mintRunToken({ issueId: "kg-refresh", mappingTeamKey: "ENG", phase: "kg-refresh", audience: "progress", ttlSeconds: 3600, secret: SECRET });
+    const response = await request(`${url}/api/runner/dependency-token`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    expect(response.status).toBe(expected);
   });
 });
 

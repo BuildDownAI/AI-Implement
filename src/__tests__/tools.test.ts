@@ -1832,18 +1832,19 @@ describe("get_tenant_health base-mode preflight", () => {
     expect(runKgRefreshPreflightMock).not.toHaveBeenCalled();
   });
 
-  it("probes the picked project's repo and dependency scope", async () => {
+  it("probes the picked project's repo and passes no dependency scope", async () => {
     vi.mocked(getMappings).mockReturnValue({
       B: makeMapping({ owner: "acme", repo: "x" }),
-      A: makeMapping({ owner: "acme", repo: "y", dependencyTokenScope: "installation" }),
+      A: makeMapping({ owner: "acme", repo: "y" }),
       C: makeMapping({ owner: "other", repo: "z" }),
     });
     runKgRefreshPreflightMock.mockResolvedValue(PREFLIGHT_OK);
     baseBoot();
     expect((await health()).kgRefreshPreflight).toEqual(PREFLIGHT_OK);
     expect(runKgRefreshPreflightMock).toHaveBeenCalledWith(expect.objectContaining({
-      kgSourceRepo: "acme/y", kgBaseMode: true, dependencyTokenScope: "installation",
+      kgSourceRepo: "acme/y", kgBaseMode: true,
     }));
+    expect(runKgRefreshPreflightMock.mock.calls[0]![0]).not.toHaveProperty("dependencyTokenScope");
   });
 });
 

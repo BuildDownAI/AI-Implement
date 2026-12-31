@@ -63,6 +63,7 @@ function mintKgRefreshProgressToken(mappingTeamKey = "KGA"): string {
 async function callHandler(opts: {
   authorization?: string;
   resolveMapping?: (key: string) => RepoMapping | undefined;
+  kgBaseMode?: boolean;
 }): Promise<{ status: number; body: Record<string, unknown> }> {
   return depToken.handleDependencyTokenRequest({
     authorization: opts.authorization,
@@ -70,6 +71,7 @@ async function callHandler(opts: {
     githubAppId: "app-id",
     githubAppPrivateKey: "fake-key",
     resolveMapping: opts.resolveMapping ?? (() => mapping()),
+    kgBaseMode: opts.kgBaseMode ?? false,
   });
 }
 
@@ -313,6 +315,36 @@ describe("handleDependencyTokenRequest", () => {
 
       expect(result.status).toBe(403);
       expect(result.body).toEqual({ error: "Unauthorized" });
+    });
+  });
+
+  describe("base mode", () => {
+    const unscoped = () => mapping({ dependencyTokenScope: null });
+    beforeEach(() => mockGetScopedToken.mockReset());
+
+    it("vends the read-only, full-lifetime owner token to a kg-refresh token whose project has no scope", async () => {
+      mockGetScopedToken.mockResolvedValueOnce({ token: "ghs_kg_token", expiresAt: "2030-01-01T00:00:00Z" });
+
+      const result = await callHandler({ authorization: `Bearer ${mintKgRefreshProgressToken()}`, resolveMapping: unscoped, kgBaseMode: true });
+
+      expect(result).toEqual({ status: 200, body: { token: "ghs_kg_token", expires_at: "2030-01-01T00:00:00Z" } });
+      expect(mockGetScopedToken.mock.calls).toEqual([
+        ["app-id", "fake-key", "acme", { permissions: { contents: "read", pull_requests: "read" }, forceRefresh: true }],
+      ]);
+    });
+
+    it("returns 403 to a token of another phase whose project has no scope", async () => {
+      const result = await callHandler({ authorization: `Bearer ${mintProgressToken()}`, resolveMapping: unscoped, kgBaseMode: true });
+
+      expect(result).toEqual({ status: 403, body: { error: "Unauthorized" } });
+      expect(mockGetScopedToken).not.toHaveBeenCalled();
+    });
+
+    it("returns 403 to a kg-refresh token whose project no longer exists", async () => {
+      const result = await callHandler({ authorization: `Bearer ${mintKgRefreshProgressToken()}`, resolveMapping: () => undefined, kgBaseMode: true });
+
+      expect(result).toEqual({ status: 403, body: { error: "Unauthorized" } });
+      expect(mockGetScopedToken).not.toHaveBeenCalled();
     });
   });
 });
