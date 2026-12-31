@@ -191,6 +191,11 @@ describe("createProductionKgRefreshServices", () => {
     expect(toolDeps.mappingExists()).toBe(true);
   });
 
+  it("gives the workflow the status tool's served-stamp reader", () => {
+    const { toolDeps } = createProductionKgRefreshServices(makeInput());
+    expect(capturedWorkflowDeps.current!.readServedStamp).toBe(toolDeps.readServedStamp);
+  });
+
   it("leaves every test-only workflow hook unset", () => {
     createProductionKgRefreshServices(makeInput());
     const deps = capturedWorkflowDeps.current!;

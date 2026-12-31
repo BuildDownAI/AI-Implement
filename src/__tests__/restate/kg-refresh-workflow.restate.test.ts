@@ -43,7 +43,7 @@ describe("KgRefresh durable workflow", () => {
   const f = createKgRefreshFixture();
   f.installHooks();
   const {
-    baseVariants, startBaseVariants, frozenTarget, buildEnvelopeInputs, stardogTokensUsed, stardog, packageFixture, readBaseline, baseExternalEffects, state, rail, mergePullRequestFn, deleteBranchFn, postOrUpdateStickyCommentFn, setCommitStatusFn, persistSnapshotShaFn, scenarios, appendJobLogCalls, resolveExecutionModeCalls, recordedDetails, armedNonces, dispatchedNonces, dispatchTimes, dispatchResults, fakeNonce, dispatchedIds, dispatchThrowAfterCommit, dispatchThrowOnce, dispatchedTokens, dispatchedEnvelopes, mintedDispatchIds, persistCalls, onOutcomeCalls, rowState, closeRowFake, markJobHeldFake, reopenHeldJobFake, closeRowsFor, closeRowFor, outcomesFor, newTriggerId, makeScenario, claimCalls, attachCalls, attachRequests, flyMachineProfile, ghaRunProfile, projectionFakes, stopCalls, machineReads, machineReadCalls, machineReadGates, dispatchFn, buildEnvelopeFn, resolveDispatchRecordFn, getWorkflowRunStatusFn, findRunByTitleFn, cancelWorkflowRunFn, readMachineRunFn, stopMachineRunFn, workflow, deadlineWorkflow, bootstrapOnlyWorkflow, kgRepo, starter, triggerViaKgRepo, kgRepoStatus, workflowDispatched, runWorkflow,
+    baseVariants, startBaseVariants, frozenTarget, buildEnvelopeInputs, stardogTokensUsed, stardog, readServedStamp, packageFixture, readBaseline, baseExternalEffects, state, rail, mergePullRequestFn, deleteBranchFn, postOrUpdateStickyCommentFn, setCommitStatusFn, persistSnapshotShaFn, scenarios, appendJobLogCalls, resolveExecutionModeCalls, recordedDetails, armedNonces, dispatchedNonces, dispatchTimes, dispatchResults, fakeNonce, dispatchedIds, dispatchThrowAfterCommit, dispatchThrowOnce, dispatchedTokens, dispatchedEnvelopes, mintedDispatchIds, persistCalls, onOutcomeCalls, rowState, closeRowFake, markJobHeldFake, reopenHeldJobFake, closeRowsFor, closeRowFor, outcomesFor, newTriggerId, makeScenario, claimCalls, attachCalls, attachRequests, flyMachineProfile, ghaRunProfile, projectionFakes, stopCalls, machineReads, machineReadCalls, machineReadGates, dispatchFn, buildEnvelopeFn, resolveDispatchRecordFn, getWorkflowRunStatusFn, findRunByTitleFn, cancelWorkflowRunFn, readMachineRunFn, stopMachineRunFn, workflow, deadlineWorkflow, bootstrapOnlyWorkflow, kgRepo, starter, triggerViaKgRepo, kgRepoStatus, workflowDispatched, runWorkflow,
   } = f;
 
   let baseEnvs: Awaited<ReturnType<typeof startBaseVariants>>;
@@ -152,6 +152,7 @@ describe("KgRefresh durable workflow", () => {
       const beforeFetch = state.fetchTarballCallCount;
       const dir = packageFixture(triggerId);
       const importsBefore = stardog.startImport.mock.calls.length;
+      readServedStamp.mockResolvedValue(NEW_STAMP);
       const done = runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
       await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, ok => ok, { label: "base dispatch" });
       state.configuredTarget = { db: "changed-db", graphName: "changed-graph" };
@@ -161,7 +162,9 @@ describe("KgRefresh durable workflow", () => {
         return { kitId: "kit-test", publishId: "publish-test" };
       });
       await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: true, guardVerdict, partCounts: { issues: 42 } });
-      expect(await done).toMatchObject({ ok: true, detail: "Stardog import verified" });
+      const success = { ok: true, detail: "Stardog import verified", stampBefore: null, stampAfter: NEW_STAMP };
+      expect(await done).toMatchObject(success);
+      expect(persistCalls.find((o) => o.dispatchId === triggerId)).toMatchObject(success);
       expect(await readBaseline(env)).toEqual({ parts: { issues: 42 }, triggerId, at: expect.any(Number) });
       expect(stardog.startImport.mock.calls.slice(importsBefore)).toEqual([[dir, ["kit.yaml", "ontology.ttl", "data/issues.nt"], frozenTarget]]);
       expect(stardog.ready.mock.calls.at(-1)).toEqual([frozenTarget]);
@@ -174,6 +177,8 @@ describe("KgRefresh durable workflow", () => {
       expect(names.indexOf("stardog-import")).toBeLessThan(names.indexOf("stardog-wait"));
       expect(names.indexOf("stardog-wait")).toBeLessThan(names.indexOf("stardog-verify"));
       expect(names.indexOf("stardog-verify")).toBeLessThan(names.indexOf("baseline"));
+      expect(names.indexOf("baseline")).toBeLessThan(names.indexOf("read-served-stamp"));
+      expect(journaledRunResult(entries, "read-served-stamp")).toBe(NEW_STAMP);
       const journal = journalText(entries);
       expect(journaledRunResult(entries, "stardog-import")).toEqual({ kitId: "kit-test", publishId: "publish-test", expectedTriples: 42, target: frozenTarget });
       expect(stardogTokensUsed).toContain("SENTINEL-stardog-token");
@@ -184,6 +189,21 @@ describe("KgRefresh durable workflow", () => {
       expect(state.fetchTarballCallCount).toBe(beforeFetch);
     }
   });
+
+  it.each(baseVariants.map(([label]) => label))("a base import passes with no stamp, and reads once, when the stamp read throws (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    packageFixture(triggerId);
+    readServedStamp.mockRejectedValue(new Error("The knowledge graph store is starting"));
+    makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    const done = runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
+    await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, ok => ok, { label: "base dispatch" });
+    await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: true, guardVerdict: "clean", partCounts: { issues: 42 } });
+    const success = { ok: true, detail: "Stardog import verified", stampBefore: null, stampAfter: null };
+    expect(await done).toMatchObject(success);
+    expect(persistCalls.find((o) => o.dispatchId === triggerId)).toMatchObject(success);
+    expect(readServedStamp).toHaveBeenCalledTimes(1);
+  }, 30_000);
 
   it.each(baseVariants.map(([label]) => label))("a live base run with no baseline counts served triples once and sends the sum without Stardog's own graphs (%s)", async label => {
     const env = baseEnvFor(label);

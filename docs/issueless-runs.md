@@ -422,7 +422,9 @@ The callback is verify-only: it checks the signature and row but never consumes 
 ## 6. Lifecycle
 
 In base mode, the cancellation commit point precedes `stardog-import`. The saved
-steps are `stardog-ready` → `stardog-import` → `stardog-wait` → `stardog-verify` → `baseline`;
+steps are `stardog-ready` → `stardog-import` → `stardog-wait` → `stardog-verify` → `baseline`
+→ `read-served-stamp`. The last step reads the served stamp for the success record's `stampAfter`;
+it is best effort, so a failed read stores `null` and the refresh still passes. The
 merge and the four sidecar gates do not run. Every final base-mode outcome runs
 `package-cleanup`, removing `<dataRoot>/stardog/` before releasing the lock.
 A gate ending `awaiting_decision` preserves the package for the decision run.
@@ -484,7 +486,7 @@ After the merge, `fetch`, `stage`, `swap`, and `verify` each run as one `ctx.run
 
 Restate re-delivers an invocation whose attempt died and replays the journal, so a restart mid-run resumes at the step that did not finish instead of dispatching a second runner. No boot-time recovery of a settings-backed stage exists. The one boot step is a one-shot sweep of rows left by the previous owner: if the old stage settings key is present, every in-flight kg-refresh row is closed `timed_out` and the key deleted. The workflow, journal, and idempotency retention is the `restate_retention_days` setting, 14 days by default, read at boot.
 
-The last refresh outcome is persisted under the `kg_refresh_last_refresh` settings key on every terminal outcome of a real refresh (success, no-new-data, failure), never for a dry-run, and survives restarts. When the record carries no stamp (a failure before the rail: timeout, rejected dispatch), `get_kg_status` reads the serving stamp live (`readServedStamp` over `getServedNamespace()`, in one `ctx.run`; an error gives `null`).
+The last refresh outcome is persisted under the `kg_refresh_last_refresh` settings key on every terminal outcome of a real refresh (success, no-new-data, failure), never for a dry-run, and survives restarts. When the record carries no stamp (a failure before the rail: timeout, rejected dispatch; or a base-mode success whose `read-served-stamp` step got no stamp), `get_kg_status` reads the serving stamp live (`readServedStamp` over `getServedNamespace()`, in one `ctx.run`; an error gives `null`).
 
 **Token validation survives restarts** because `verifyAndConsumeRunToken` and `verifyRunToken` are DB-only — they read `runner_tokens` rows written at dispatch time.
 
