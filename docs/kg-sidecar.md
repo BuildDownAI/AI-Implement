@@ -161,13 +161,14 @@ KG page shows it, so a Save on the page stores it. A stored default does not
 follow a later change of the database name: clear both fields and save to get the
 new defaults. Token mode, or an empty database, has no default.
 
-A change to KG code repo or Graph label applies at the next orchestrator restart.
+A change to the Graph label applies when the next refresh builds its envelope, with
+no orchestrator restart.
 When no code repo row exists, boot first tries `KG_CODE_REPO`, then carries over
 `code_repo.slug` from the local image's `/app/kg/sources.yml`. Invalid or absent
 files and slugs are ignored. This carry-over must happen on a customer image
 before switching to a base image, where the file is absent. Existing rows,
 including empty rows, always win. In base mode an empty Graph label defaults to
-the code repository name (`owner/name` → `name`) without writing a label row.
+the graph name (`kg_graph_name`) without writing a label row.
 With `KG_SOURCE_REPO` set, refresh remains in customer mode and these rows are inert.
 The admin page and the admin MCP tool `set_kg_base_settings` both write these two rows.
 Through `/mcp`, an admin can call `set_kg_base_settings` with

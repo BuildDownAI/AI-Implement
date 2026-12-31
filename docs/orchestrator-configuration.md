@@ -99,7 +99,7 @@ The sign-in allowlist is a fifth shape, closest to the second: the environment a
 | `LINEAR_PICKUP_LABEL` | `settings` row `linear_pickup_label` | Row (trimmed, non-empty) > `AI-Implement` | `/admin#settings` |
 | `RUNNER_IMAGE_ALLOWED_PREFIXES` | `settings` row `runner_image_allowed_prefixes` | Row > no extra prefixes | `/admin#settings` |
 | `KG_CODE_REPO` | `settings` row `kg_code_repo` | Row > unset; boot seeds env before local `sources.yml` carry-over | `/admin#kg-pipelines` |
-| `KG_GRAPH_LABEL` | `settings` row `kg_graph_label` | Nonempty row > code repo name in base mode | `/admin#kg-pipelines` |
+| `KG_GRAPH_LABEL` | `settings` row `kg_graph_label` | Nonempty row > boot-resolved graph name in base mode | `/admin#kg-pipelines` |
 | `KG_BASE_REPO` | `settings` row `kg_base_repo` | Row > unset | `/admin#settings` |
 | `KG_MATERIALIZE_DIRECT` | `settings` row `kg_materialize_direct` | Row > off (rdflib) | Materialize control on `/admin#kg-pipelines` |
 | `KG_EXECUTION_MODE` | `settings` row `kg_execution_mode` | Row > Fly when configured, else GitHub Actions | Backend control on `/admin#kg-pipelines` |
