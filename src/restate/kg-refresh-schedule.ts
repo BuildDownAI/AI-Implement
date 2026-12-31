@@ -6,8 +6,10 @@
  * uses (`trigger_kg_refresh`, with the schedule acting as the system caller), so the credential preflight is not copied.
  *
  * `busy` does not read the deploy hold: the tool answers 409 `deploy-in-progress`, which maps to a
- * `busy` fire answer and leaves the occurrence due. `KgRepo` and `orchestratorTools` are
- * imported as types only, so this module adds no runtime import cycle.
+ * `busy` fire answer and leaves the occurrence due. A base-mode orchestrator with no project answers
+ * 422 `kg-no-projects`, which maps the same way. With `defaults`, an object with no stored schedule
+ * becomes an enabled one at its first `check`, so the first refresh starts once a project exists.
+ * `KgRepo` and `orchestratorTools` are imported as types only, so this module adds no runtime import cycle.
  */
 import type { ObjectContext } from "@restatedev/restate-sdk";
 import { systemCaller } from "../mcp-identity.js";
@@ -39,12 +41,17 @@ function mapToolAnswer(result: { content: Array<{ type: string; text: string }>;
   if (parsed.status === 409 && (error === "deploy-in-progress" || error === "refresh-in-progress")) {
     return { outcome: "busy", detail: error };
   }
+  if (parsed.status === 422 && error === "kg-no-projects") return { outcome: "busy", detail: error };
   const detail = typeof body.detail === "string" ? body.detail : undefined;
   return refused([`HTTP ${String(parsed.status)}`, error, detail].filter(Boolean).join(": "));
 }
 
-export function createKgRefreshSchedulePipeline(runRepo: string): ScheduledPipeline {
+export function createKgRefreshSchedulePipeline(
+  runRepo: string,
+  defaults?: ScheduledPipeline["defaults"],
+): ScheduledPipeline {
   return {
+    ...(defaults ? { defaults } : {}),
     async busy(ctx: ObjectContext): Promise<BusyRead> {
       const lease = await ctx.objectClient<KgRepoDefinition>(KG_REPO, runRepo).status();
       if (lease === null) return { busy: false };

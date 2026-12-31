@@ -77,8 +77,9 @@ const worldFor = (key: string): World => {
   return w;
 };
 
-function fakePipeline(key: string): ScheduledPipeline {
+function fakePipeline(key: string, defaults?: ScheduledPipeline["defaults"]): ScheduledPipeline {
   return {
+    ...(defaults ? { defaults } : {}),
     busy: (ctx) =>
       ctx.run("busy", async () => {
         const w = worldFor(key);
@@ -114,12 +115,22 @@ const adapter: PipelineScheduleAdapter = {
 
 const TOOL_KEYS = VARIANTS.flatMap(([label]) => [`tool-${label}-a`, `tool-${label}-b`, `tool-${label}-c`]);
 
+const DEFAULTS = { time: "23:30", zone: "America/Denver" };
+const DEFAULT_RULES = ["first", "busy-fire", "busy-read", "off", "own"];
+const defaultKey = (label: string, rule: string): string => `default-${label}-${rule}`;
+const DEFAULT_KEYS = VARIANTS.flatMap(([label]) => DEFAULT_RULES.map((r) => defaultKey(label, r)));
+const bareKey = (label: string): string => `bare-${label}`;
+const BARE_KEYS = VARIANTS.map(([label]) => bareKey(label));
+
 let envs: Map<string, RestateEnvironment>;
 
 beforeAll(async () => {
-  const keys = [...pipelineScheduleContractKeys(), ...TOOL_KEYS];
+  const keys = [...pipelineScheduleContractKeys(), ...TOOL_KEYS, ...BARE_KEYS];
   const schedule = createPipelineSchedule({
-    pipelines: Object.fromEntries(keys.map((k) => [k, fakePipeline(k)])),
+    pipelines: Object.fromEntries([
+      ...keys.map((k) => [k, fakePipeline(k)] as const),
+      ...DEFAULT_KEYS.map((k) => [k, fakePipeline(k, DEFAULTS)] as const),
+    ]),
     now: async (ctx) => worldFor(ctx.key).clock,
   });
   envs = await startVariants([schedule, scheduleCaller, orchestratorTools]);
@@ -130,6 +141,85 @@ afterAll(async () => {
 });
 
 registerPipelineScheduleContract(adapter, (label) => envs.get(label)!);
+
+describe("default schedule", () => {
+  // 12:00 on 2026-10-14 in Denver (MDT): the latest 23:30 occurrence is the evening before.
+  const NOON = Date.parse("2026-10-14T18:00:00Z");
+  const LATEST = "2026-10-14T05:30:00.000Z";
+  const FOLLOWING = "2026-10-15T05:30:00.000Z";
+  const DAY = 86_400_000;
+  const labels = VARIANTS.map(([label]) => label);
+
+  function begin(label: string, key: string) {
+    const baseUrl = envs.get(label)!.baseUrl();
+    const w = newWorld(key);
+    w.setClock(NOON);
+    return {
+      w,
+      get: () => callObject<Record<string, unknown> | null>(baseUrl, "PipelineSchedule", key, "get", undefined),
+      check: () => callObject<{ action: string }>(baseUrl, "PipelineSchedule", key, "check", undefined),
+      set: (body: unknown) => adapter.set(baseUrl, key, body),
+    };
+  }
+  const stored = { enabled: true, ...DEFAULTS, lastFiredOccurrence: null, lastStartedRunId: null, lastResult: null };
+
+  it.each(labels)("the first check stores an enabled schedule and fires in the same call; later occurrences follow (%s)", async (label) => {
+    const s = begin(label, defaultKey(label, "first"));
+    expect(await s.get()).toBeNull();
+    expect(await s.check()).toEqual({ action: "started" });
+    expect(s.w.calls()).toEqual(["busy", "fire"]);
+    expect(await s.get()).toMatchObject({ enabled: true, ...DEFAULTS, lastFiredOccurrence: LATEST });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(s.w.calls()).toEqual(["busy", "fire"]);
+    s.w.setClock(NOON + DAY);
+    expect(await s.check()).toEqual({ action: "started" });
+    expect(await s.get()).toMatchObject({ lastFiredOccurrence: FOLLOWING });
+  });
+
+  it.each(labels)("a busy fire is retried on each check and stays due until it starts (%s)", async (label) => {
+    const s = begin(label, defaultKey(label, "busy-fire"));
+    s.w.queueFire({ outcome: "busy", detail: "not yet" }, { outcome: "busy", detail: "not yet" });
+    for (let n = 0; n < 2; n++) {
+      expect(await s.check()).toEqual({ action: "busy" });
+      expect(await s.get()).toMatchObject(stored);
+    }
+    expect(await s.check()).toEqual({ action: "started" });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(s.w.calls().filter((c) => c === "fire")).toHaveLength(3);
+  });
+
+  it.each(labels)("an occupied worker on the first check still stores the default, and the occurrence stays due (%s)", async (label) => {
+    const s = begin(label, defaultKey(label, "busy-read"));
+    await s.w.setBusy({ busy: true, holder: "manual-run", awaitingDecision: false });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(await s.get()).toMatchObject(stored);
+    await s.w.setBusy({ busy: false });
+    expect(await s.check()).toEqual({ action: "started" });
+  });
+
+  it.each(labels)("a schedule turned off stays off (%s)", async (label) => {
+    const s = begin(label, defaultKey(label, "off"));
+    await s.set({ enabled: false });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(await s.get()).toMatchObject({ enabled: false });
+    expect(s.w.calls()).toEqual([]);
+  });
+
+  it.each(labels)("a person's own time and zone are kept (%s)", async (label) => {
+    const s = begin(label, defaultKey(label, "own"));
+    await s.set({ enabled: true, time: "03:00", zone: "UTC" });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(await s.get()).toMatchObject({ enabled: true, time: "03:00", zone: "UTC" });
+    expect(s.w.calls()).toEqual([]);
+  });
+
+  it.each(labels)("a pipeline with no defaults and no state does nothing and stores nothing (%s)", async (label) => {
+    const s = begin(label, bareKey(label));
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(await s.get()).toBeNull();
+    expect(s.w.calls()).toEqual([]);
+  });
+});
 
 interface ToolResult { content?: Array<{ text: string }>; isError?: boolean }
 

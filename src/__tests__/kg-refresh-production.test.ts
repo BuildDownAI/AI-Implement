@@ -44,6 +44,17 @@ vi.mock("../restate/kg-refresh-workflow.js", async (importOriginal) => {
     },
   };
 });
+const capturedScheduleDeps: { current?: import("../restate/pipeline-schedule.js").PipelineScheduleDeps } = {};
+vi.mock("../restate/pipeline-schedule.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../restate/pipeline-schedule.js")>();
+  return {
+    ...actual,
+    createPipelineSchedule: (deps: import("../restate/pipeline-schedule.js").PipelineScheduleDeps) => {
+      capturedScheduleDeps.current = deps;
+      return actual.createPipelineSchedule(deps);
+    },
+  };
+});
 const appendLogIfAbsent = vi.fn((_entry: unknown) => 1);
 vi.mock("../log.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../log.js")>()),
@@ -1179,6 +1190,16 @@ describe("base production composition", () => {
     kgNamespace: "https://kg/", kgGraphName: "graph", kgStardogDb: "database",
   };
   const mapping = { owner: "acme", repo: "kg", dependencyTokenScope: "installation" };
+
+  it("gives the KG schedule a nightly default in base mode", () => {
+    createProductionKgRefreshServices(makeInput({ source: baseSource }));
+    expect(capturedScheduleDeps.current!.pipelines["kg-refresh"].defaults).toEqual({ time: "23:30", zone: "America/Denver" });
+  });
+
+  it("gives the KG schedule no default in customer mode", () => {
+    createProductionKgRefreshServices(makeInput());
+    expect(capturedScheduleDeps.current!.pipelines["kg-refresh"]).not.toHaveProperty("defaults");
+  });
 
   it("uses the picked project's identity, values and dependency scope", async () => {
     await testDb({ mode: "memory" });

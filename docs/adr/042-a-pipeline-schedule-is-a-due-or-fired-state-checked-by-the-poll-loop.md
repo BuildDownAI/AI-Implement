@@ -41,3 +41,11 @@ The orchestrator already has the right shape for "do this once per condition": t
 ## Consequences
 
 A due occurrence is retried on every poll tick until the worker is free, so `busy` must be cheap and side-effect free. The poll loop (`checkPipelineSchedules`) calls `check` each cycle, and the `get_pipeline_schedule` and `set_pipeline_schedule` tools read and write the state; KG refresh is the first registered pipeline. The replace action is a one-way send and `check` records `replaced` before the cancel lands, so a lost cancel is not repeated and the schedule waits for the decision-gate timeout.
+
+## Amendment (2026-12-31): a pipeline may have a default schedule
+
+A new orchestrator had no nightly KG refresh until a person set a schedule, and no first refresh until a person started one ([AII-2636](https://linear.app/eudoxus/issue/AII-2636)).
+
+**Decision 7.** A `ScheduledPipeline` may declare `defaults: { time, zone }`. When `check` finds no state for such a pipeline, it stores `{ enabled: true, time, zone, lastFiredOccurrence: null, ... }` and goes on in the same call, so the latest occurrence is due at once. Empty state still means "off" for a pipeline with no `defaults`. A stored state is never replaced, so a schedule a person turned off stays off. There is still no `seed` handler, env var or row. The `kg-refresh` pipeline declares 23:30 America/Denver in base mode and nothing in customer mode.
+
+**Decision 4.** `busy` is no longer only an occupied worker: it is also a pipeline that cannot start yet. `kg-refresh` answers `busy` for 422 `kg-no-projects`, so the first occurrence stays due until the orchestrator has a project. The check is made inside `fire`, not by hooking the paths that add a project (the admin page, `add_project`, the control plane), because `check` sees the result of all of them.

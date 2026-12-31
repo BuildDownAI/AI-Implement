@@ -295,13 +295,13 @@ The run sits in the journal three times (the step's result, the state write and 
 
 `PipelineSchedule` (`src/restate/pipeline-schedule.ts`, AII-1431, [ADR 042](adr/042-a-pipeline-schedule-is-a-due-or-fired-state-checked-by-the-poll-loop.md)) is a Virtual Object, one per scheduled pipeline, that fires the pipeline once a day at a local time. Restate 1.7.10 has no native cron, and a delayed self-send brings back cancel-and-re-arm, so a schedule is a state: each day has one occurrence, and `lastFiredOccurrence` records whether it fired. The poll loop is the tick. KG refresh is the first consumer (AII-1432; `docs/issueless-runs.md` § Reserve and dispatch).
 
-State (one key, `state`): `enabled`, `time` (`HH:MM`), `zone` (IANA), `lastFiredOccurrence`, `lastStartedRunId`, `lastResult` (`started`, `refused`, or `replaced`). Empty state is "off": `get` answers `null`. There is no `seed` handler. The tools service is the only door to `set`: `set_pipeline_schedule` (admin) and `get_pipeline_schedule` (user, answers `{ pipeline, schedule, nextOccurrence }`; `schedule` is `null` when off). A 400 from the object comes back as a `{ status: 400, body: { error } }` answer. `PipelineSchedule` is bound only with the KG services, so when no KG composition is bound both tools return before any object call: `get` answers `schedule: null, available: false`, `set` answers `{ status: 501, body: { error: "kg-source-repo-not-configured" } }`.
+State (one key, `state`): `enabled`, `time` (`HH:MM`), `zone` (IANA), `lastFiredOccurrence`, `lastStartedRunId`, `lastResult` (`started`, `refused`, or `replaced`). Empty state is "off" for a pipeline with no `defaults`. For a pipeline with `defaults` (`{ time, zone }`), the first `check` stores an enabled schedule with `lastFiredOccurrence: null`, so the latest occurrence is due at once; a stored state, on or off, is never replaced by the defaults. `get` answers `null` while no state is stored. There is no `seed` handler. The tools service is the only door to `set`: `set_pipeline_schedule` (admin) and `get_pipeline_schedule` (user, answers `{ pipeline, schedule, nextOccurrence }`; `schedule` is `null` when no state is stored). A 400 from the object comes back as a `{ status: 400, body: { error } }` answer. `PipelineSchedule` is bound only with the KG services, so when no KG composition is bound both tools return before any object call: `get` answers `schedule: null, available: false`, `set` answers `{ status: 501, body: { error: "kg-source-repo-not-configured" } }`.
 
 | Handler | Kind | Does |
 |---|---|---|
 | `get` | shared | The state, or `null`; plus `nextOccurrence` when the schedule is on |
 | `set` | exclusive, `ingressPrivate` | Merges `{ enabled?, time?, zone? }`; a bad value or a key outside `deps.pipelines` is a 400 with state unchanged. Turning on, or changing `time` or `zone`, marks the latest past occurrence as fired, so a 03:00 schedule turned on at 14:00 does not fire at once |
-| `check` | exclusive | The only handler that calls the pipeline's `busy`, `replace`, or `fire`, and it records the answer in the same handler |
+| `check` | exclusive | With no state and a pipeline with `defaults`, stores the default schedule and goes on with it. The only handler that calls the pipeline's `busy`, `replace`, or `fire`, and it records the answer in the same handler |
 
 `check`, when the schedule is on and the latest occurrence differs from `lastFiredOccurrence` (due):
 
@@ -310,16 +310,16 @@ State (one key, `state`): `enabled`, `time` (`HH:MM`), `zone` (IANA), `lastFired
 | busy | no, or the pipeline has no `replace`, or that run was already replaced | | nothing; still due |
 | busy | yes, not yet replaced | | `replace(holder)` once; `lastResult = replaced`; still due |
 | free | | `started` | fired; `lastStartedRunId` set |
-| free | | `busy` | nothing; still due (the worker became busy between the read and the start) |
+| free | | `busy` | nothing; still due (the worker became busy between the read and the start, or the pipeline cannot start yet: KG refresh with no project) |
 | free | | `refused` | fired; not retried until the next occurrence |
 
-Off, empty, or not-due states call nothing, `busy` included.
+Off and not-due states call nothing, `busy` included, and so does an empty state of a pipeline with no `defaults`.
 
 `latestOccurrence(nowMs, time, zone)` is pure and uses `Intl.DateTimeFormat` only. A local time inside a spring-forward gap maps to the first instant after the gap; a time that occurs twice at fall-back maps to the first; several missed days give one occurrence, the latest.
 
 `checkPipelineSchedules(keys)` is the poll-loop caller: one POST per key to `PipelineSchedule/<key>/check`. It makes no call during a deploy hold (AII-1281) or unless the sidecar is `ready` and registration is `registered`, and a failed call logs one line and never throws.
 
-A pipeline joins by registering its `ScheduledPipeline` (`busy`, optional `replace`, `fire`) and calling `registerPipelineScheduleContract` (`src/__tests__/restate/pipeline-schedule-contract.ts`) from its `*.restate.test.ts`: 11 scenarios on both variants, no sleeping.
+A pipeline joins by registering its `ScheduledPipeline` (`busy`, optional `replace`, `fire`, optional `defaults`) and calling `registerPipelineScheduleContract` (`src/__tests__/restate/pipeline-schedule-contract.ts`) from its `*.restate.test.ts`: 11 scenarios on both variants, no sleeping.
 
 ## The tools service
 

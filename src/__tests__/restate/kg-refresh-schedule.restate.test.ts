@@ -15,7 +15,7 @@ import type { PipelineScheduleAdapter, ScheduleWorld } from "./pipeline-schedule
 import { pipelineScheduleContractKeys, registerPipelineScheduleContract } from "./pipeline-schedule-contract.js";
 
 const LABELS = VARIANTS.map(([label]) => label);
-const KG_RULES = ["a", "b", "b2", "c", "d", "e", "f", "g"];
+const KG_RULES = ["a", "b", "b2", "c", "d", "e", "f", "g", "h", "i"];
 const kgKey = (label: string, rule: string): string => `kg-${label}-${rule}`;
 const slugOf = (key: string): string => `owner/${key}`;
 
@@ -343,5 +343,27 @@ describe("kg-refresh schedule rules", () => {
     expect(s.w.toolCalls[0].caller.kind).toBe("system");
     expect(s.w.toolCalls[0].args).toEqual({});
     expect((await s.get()).lastResult?.detail).toContain("tool failed");
+  }, 30_000);
+
+  it.each(LABELS)("(h) 422 kg-no-projects leaves the occurrence due until a refresh starts (%s)", async (label) => {
+    const s = begin(label, "h");
+    await s.turnOnAndDue();
+    s.w.toolAnswers.push({ status: 422, body: { error: "kg-no-projects" } }, { status: 422, body: { error: "kg-no-projects" } });
+    expect(await s.check()).toEqual({ action: "busy" });
+    expect(await s.check()).toEqual({ action: "busy" });
+    expect((await s.get()).lastFiredOccurrence).toBe(PREVIOUS);
+    expect(await s.check()).toEqual({ action: "started" });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect(s.w.toolCalls).toHaveLength(3);
+  }, 30_000);
+
+  it.each(LABELS)("(i) 422 kg-mapping-not-found counts as fired, refused (%s)", async (label) => {
+    const s = begin(label, "i");
+    await s.turnOnAndDue();
+    s.w.toolAnswers.push({ status: 422, body: { error: "kg-mapping-not-found" } });
+    expect(await s.check()).toEqual({ action: "refused" });
+    expect(await s.check()).toEqual({ action: "none" });
+    expect((await s.get()).lastFiredOccurrence).toBe(OCCURRENCE);
+    expect(s.w.toolCalls).toHaveLength(1);
   }, 30_000);
 });
