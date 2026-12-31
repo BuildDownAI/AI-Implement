@@ -1,0 +1,18 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"error\":\"stardog-query-failed\",\"detail\":\"Stardog Run count query answered HTTP 500\"}"
+      }
+    ],
+    "structuredContent": {
+      "error": "stardog-query-failed",
+      "detail": "Stardog Run count query answered HTTP 500"
+    }
+  }
+}

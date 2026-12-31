@@ -1,0 +1,28 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"db\":\"kg-contract-db\",\"graphs\":[{\"graph\":\"urn:graph:a\",\"triples\":3},{\"graph\":\"urn:graph:b\",\"triples\":4}],\"totalTriples\":7}"
+      }
+    ],
+    "structuredContent": {
+      "db": "kg-contract-db",
+      "graphs": [
+        {
+          "graph": "urn:graph:a",
+          "triples": 3
+        },
+        {
+          "graph": "urn:graph:b",
+          "triples": 4
+        }
+      ],
+      "totalTriples": 7
+    }
+  }
+}

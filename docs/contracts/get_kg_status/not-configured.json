@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"error\": \"KG refresh is not configured\"\n}"
+      }
+    ],
+    "structuredContent": {
+      "error": "KG refresh is not configured"
+    }
+  }
+}

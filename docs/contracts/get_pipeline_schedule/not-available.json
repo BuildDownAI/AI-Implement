@@ -1,0 +1,22 @@
+{
+  "request": {
+    "args": {
+      "pipeline": "kg-refresh"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"pipeline\": \"kg-refresh\",\n  \"schedule\": null,\n  \"nextOccurrence\": null,\n  \"available\": false\n}"
+      }
+    ],
+    "structuredContent": {
+      "pipeline": "kg-refresh",
+      "schedule": null,
+      "nextOccurrence": null,
+      "available": false
+    }
+  }
+}

@@ -170,6 +170,10 @@ const CONTRACT_TEST_FILES: Record<string, string> = {
   update_project_settings: "src/__tests__/project-tools-contract.test.ts",
   list_orchestrator_tools: "src/__tests__/fixed-tools-contract.test.ts",
   call_orchestrator_tool: "src/__tests__/fixed-tools-contract.test.ts",
+  get_kg_status: "src/__tests__/kg-read-tools-contract.test.ts",
+  get_kg_graph_counts: "src/__tests__/kg-read-tools-contract.test.ts",
+  get_pipeline_schedule: "src/__tests__/kg-read-tools-contract.test.ts",
+  kg_hybrid_search: "src/__tests__/kg-read-tools-contract.test.ts",
 };
 
 export function checkExchange(tool: string, scenario: string, recorded: Exchange): void {

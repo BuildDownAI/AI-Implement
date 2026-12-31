@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "query": "contract"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "KG sidecar unavailable: connection refused"
+      }
+    ],
+    "isError": true
+  }
+}
