@@ -1592,6 +1592,9 @@ const KG_TOOL_DESCRIPTIONS: Record<string, string> = {
     "Returns a repository's commits and merged PRs. Args: repo, and optionally branch, since, until, pr, kind, limit.",
 };
 
+/** The open argument record every `kg_*` tool accepts: each sidecar tool validates its own fields. */
+export const KgToolArgsSchema = z.record(z.string(), z.unknown());
+
 /**
  * Builds one Restate handler per `kg_*` tool name. Each forwards its raw `args` to
  * `SidecarMemoryProvider.callKgTool` (src/kg-provider.ts) — the non-streaming counterpart
@@ -1602,8 +1605,6 @@ const KG_TOOL_DESCRIPTIONS: Record<string, string> = {
  * tool's response is always `{ content, isError }` (the `tool()` wrapper's fixed contract),
  * never a top-level JSON-RPC `error`.
  */
-export const KgToolArgsSchema = z.record(z.string(), z.unknown());
-
 function kgTool(name: string) {
   return tool(
     { description: KG_TOOL_DESCRIPTIONS[name] ?? name, input: KgToolArgsSchema, role: "user", operation: "read" },

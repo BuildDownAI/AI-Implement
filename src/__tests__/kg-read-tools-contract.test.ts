@@ -25,6 +25,7 @@ import {
   GetPipelineScheduleAnswerSchema,
 } from "../kg-read-answers.js";
 import { KgSearchAnswer } from "../kg-search-answer.js";
+import { KG_BASE_RUN_KEY } from "../kg-refresh-source.js";
 import { testDb } from "./helpers/test-db.js";
 import { kgSearchSidecarFixture } from "./helpers/fixtures/kg-search.js";
 import { checkExchange, recordExchange, type Exchange, type RecordOptions } from "./contract-recorder.js";
@@ -57,12 +58,14 @@ interface World {
   schedule: ScheduleState | null;
 }
 
-/** The object clients `get_kg_status` and `get_pipeline_schedule` read, keyed by definition name. */
-function objectClient(world: World): RecordOptions["objectClient"] {
-  return (definition) => {
+/** The object clients `get_kg_status` and `get_pipeline_schedule` read, keyed by definition name.
+ *  `expectKgRepoKey` pins the key the handler addresses, so a base-mode call must read `kg-base`. */
+function objectClient(world: World, expectKgRepoKey?: string): RecordOptions["objectClient"] {
+  return (definition, key) => {
     const name = (definition as { name?: string }).name;
     switch (name) {
       case "KgRepo":
+        if (expectKgRepoKey !== undefined) expect(key).toBe(expectKgRepoKey);
         return { status: async () => world.inFlight };
       case "FlyMachineProfile":
       case "GhaRunProfile":
@@ -225,12 +228,20 @@ describe("recorded get_kg_status exchanges", () => {
   });
 
   it("no-refresh", async () => {
-    tools.setKgRefreshToolDeps(refreshDeps());
-    const recorded = await recordExchange("get_kg_status", { args: {} }, { objectClient: objectClient({ inFlight: null, schedule: null }) });
+    // Base mode (no customer KG source repo): the run is addressed by the fixed `kg-base` key,
+    // and base mode supports only Fly or local Docker, never GitHub Actions.
+    vi.stubEnv("RUNNER_MODE", "local");
+    tools.setKgRefreshToolDeps(refreshDeps({ kgSourceRepo: KG_BASE_RUN_KEY }));
+    const recorded = await recordExchange(
+      "get_kg_status",
+      { args: {} },
+      { objectClient: objectClient({ inFlight: null, schedule: null }, KG_BASE_RUN_KEY) },
+    );
     const answer = expectStructuredMatchesText(recorded);
     expect(answer.stage).toBe("idle");
     expect(answer.lastRefresh).toBeNull();
     expect(answer.servedStamp).toBeNull();
+    expect(answer.executionMode).toEqual({ effective: "local-docker", source: "runner-mode", setting: "github-actions" });
     expectAnswer(recorded, GetKgStatusAnswerSchema);
     checkExchange("get_kg_status", "no-refresh", recorded);
   });
