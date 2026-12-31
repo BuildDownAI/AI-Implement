@@ -792,6 +792,26 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
       if (input.baseMode && envelope.kgStardogDb && envelope.kgGraphName) {
         stardogTarget = kgHoldSchema.shape.stardogTarget.parse({ db: envelope.kgStardogDb, graphName: envelope.kgGraphName });
       }
+      // A live base-mode run with no baseline cannot tell an empty database from a full one, so the
+      // orchestrator counts what the target already serves and sends the number in the envelope
+      // (AII-2639). The runner cannot reach Stardog. A dry run publishes nothing, a run with a
+      // baseline compares against it, and a resume returned above: none of them count.
+      // Journaled once, so a dispatch retry or a replay sends the same number and never counts again.
+      let dispatchEnvelope = envelope;
+      if (input.baseMode && !input.dryRun && !input.baseline) {
+        const servedTriples = await ctx.run("served-triples", async () => {
+          if (!deps.stardog) throw new restate.TerminalError("Stardog client is not configured");
+          if (!stardogTarget) throw new restate.TerminalError("Base refresh has no Stardog target");
+          try {
+            const { graphs } = await deps.stardog.countTriplesPerGraph(stardogTarget);
+            // Stardog's own graphs start with `tag:stardog:`; everything else is ours.
+            return graphs.filter((g) => !g.graph.startsWith("tag:stardog:")).reduce((sum, g) => sum + g.triples, 0);
+          } catch (err) {
+            throw stardogStepError(err);
+          }
+        }, { ...stardogWaitOptions(deps.stardogPollMs ?? 30_000), maxRetryAttempts: 3 });
+        dispatchEnvelope = { ...envelope, kgServedTriples: servedTriples };
+      }
 
       // Tokens are minted inside the journaled step and never leave it: the step result
       // carries no secret, so none reaches the Restate journal. Minted at most once per
@@ -837,7 +857,7 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
           minted ??= deps.mintRunTokens({ dispatchId, ttlSeconds }, record);
           const machineNonce = executionMode === GHA_EXECUTION_MODE ? null : deps.deriveMachineNonce(dispatchId, attempt);
           const result = await deps.dispatch({
-            envelope, tokens: minted, dispatchId, machine, jobTimeoutMinutes, machineId: claim.machineId, executionMode, machineNonce,
+            envelope: dispatchEnvelope, tokens: minted, dispatchId, machine, jobTimeoutMinutes, machineId: claim.machineId, executionMode, machineNonce,
             ...(deps.serve !== undefined && { serve: deps.serve }),
           });
           return {
