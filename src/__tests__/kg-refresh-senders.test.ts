@@ -5,6 +5,7 @@ import { syncRowToMachineNonce, type KeptMachineFly } from "../restate/kg-refres
 import { buildLocalRunnerEnv, type LocalRunnerInput, type LocalRunnerServeInput } from "../local-docker.js";
 import type { CreateMachineOpts, Machine } from "../fly-machines.js";
 import { buildKgRefreshRunConfig, decodeRunConfig, type RunConfigV1 } from "../run-config.js";
+import { KG_BASE_RUN_KEY } from "../kg-refresh-source.js";
 import { makeAppConfig, makeScopedInstallationToken } from "./helpers/builders.js";
 
 vi.mock("../restate/kg-refresh-production.js", async (importOriginal) => ({
@@ -389,9 +390,9 @@ describe("Fly runner image stamp", () => {
 
   it("base mode uses the stamped image and resolves no repository override", async () => {
     vi.stubEnv("AI_IMPLEMENT_FLY_RUNNER_IMAGE", STAMP);
-    const { deps, created } = makeDeps({}, { sessionImage: BUILTIN });
+    const { deps, created } = makeDeps({}, { sessionImage: BUILTIN, kgSourceRepo: KG_BASE_RUN_KEY });
 
-    await createKgRefreshSenders(deps)["fly-machines"](makeInput({ envelope: { ...envelope, kgBaseMode: true } }));
+    await createKgRefreshSenders(deps)["fly-machines"](makeInput({ envelope: { ...envelope, kgCodeRepo: "acme/code", kgBaseMode: true } }));
 
     expect(deps.resolveRunnerImage).not.toHaveBeenCalled();
     expect(created[0]!.config.image).toBe(STAMP);
@@ -504,8 +505,9 @@ describe("Fly durable_until at launch (AII-2531)", () => {
 
 describe("base-mode senders", () => {
   it.each(["fly-machines", "local-docker"] as const)("%s uses only code repo boot credentials and the configured image", async backend => {
-    const { deps, created } = makeDeps({}, { kgSourceRepo: "acme/code" });
-    await createKgRefreshSenders(deps)[backend](makeInput({ envelope: { ...envelope, kgSourceRepo: "acme/code", kgBaseMode: true } }));
+    // The boot key is `kg-base`; the sender must read the picked repo from the envelope instead.
+    const { deps, created } = makeDeps({}, { kgSourceRepo: KG_BASE_RUN_KEY });
+    await createKgRefreshSenders(deps)[backend](makeInput({ envelope: { ...envelope, kgSourceRepo: "acme/code", kgCodeRepo: "acme/code", kgBaseMode: true } }));
     expect(deps.getScopedInstallationToken).toHaveBeenCalledExactlyOnceWith("1", "key", "acme", { repositories: ["code"] });
     expect(deps.getInstallationToken).not.toHaveBeenCalled();
     expect(deps.fetchDefaultBranch).not.toHaveBeenCalled();

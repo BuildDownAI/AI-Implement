@@ -183,6 +183,11 @@ describe("while Restate cannot serve", () => {
 });
 
 describe("base refresh admin wiring", () => {
+  it("the boot preflight reports ok with no results when no project exists", async () => {
+    expect(await index.kgBaseRunPreflight({ githubAppId: "1", githubAppPrivateKey: "key" }))
+      .toEqual({ ok: true, checkedAt: expect.any(Number), results: [] });
+  });
+
   it("serves KG status without KG_SOURCE_REPO", async () => {
     const source = await import("../kg-refresh-source.js");
     source.setBootKgRefreshSource(source.resolveKgRefreshSource(null, {

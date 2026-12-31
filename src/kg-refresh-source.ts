@@ -1,7 +1,11 @@
 import { parseDocument, isMap } from "yaml";
 import { posix, win32 } from "node:path";
+import type { RepoMapping } from "./config.js";
 
-/** Refresh identity resolved once at orchestrator boot. Base code comes from the runner image. */
+/** The `KgRepo` key of a base-mode refresh. A fixed key, not a repository: the run project is picked for each refresh. */
+export const KG_BASE_RUN_KEY = "kg-base";
+
+/** Base-mode inputs. Base code comes from the runner image; the run project is picked from the mappings. */
 export interface KgBaseSettings {
   kgCodeRepo?: string | null;
   kgNamespace?: string | null;
@@ -11,16 +15,46 @@ export interface KgBaseSettings {
 }
 export type KgRefreshSource =
   | { mode: "customer"; runRepo: string }
-  | ({ mode: "base"; runRepo: string } & Required<{ [K in keyof KgBaseSettings]: string }>)
+  | { mode: "base"; runRepo: string; kgNamespace: string; kgGraphName: string; kgStardogDb: string }
   | { mode: "unavailable"; reason: string };
 
 export function resolveKgRefreshSource(kgSourceRepo: string | null | undefined, base: KgBaseSettings): KgRefreshSource {
   if (kgSourceRepo?.trim()) return { mode: "customer", runRepo: kgSourceRepo.trim() };
-  const names = { kgCodeRepo: "kg_code_repo", kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
+  const names = { kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
   const missing = (Object.keys(names) as Array<keyof typeof names>).filter(k => !base[k]?.trim());
   if (missing.length) return { mode: "unavailable", reason: `KG_SOURCE_REPO is unset; missing base-mode values: ${missing.map(k => names[k]).join(", ")}` };
-  const values = Object.fromEntries(Object.keys(names).map(k => [k, base[k as keyof KgBaseSettings]!.trim()])) as Required<{ [K in keyof KgBaseSettings]: string }>;
-  return { mode: "base", runRepo: values.kgCodeRepo, ...values, kgGraphLabel: base.kgGraphLabel?.trim() || values.kgCodeRepo.split("/")[1] };
+  return {
+    mode: "base", runRepo: KG_BASE_RUN_KEY,
+    kgNamespace: base.kgNamespace!.trim(), kgGraphName: base.kgGraphName!.trim(), kgStardogDb: base.kgStardogDb!.trim(),
+  };
+}
+
+/**
+ * The project a base-mode refresh runs under, picked once for each refresh. Pure and independent of
+ * mapping order: the owner with the most projects wins (ties go to the name that sorts first), and
+ * within that owner the team key that sorts first wins. `null` when no project exists.
+ */
+export function pickKgRunProject(
+  mappings: Record<string, Pick<RepoMapping, "owner" | "repo">>,
+): { teamKey: string; owner: string; repo: string } | null {
+  const entries = Object.entries(mappings);
+  if (entries.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const [, mapping] of entries) counts.set(mapping.owner, (counts.get(mapping.owner) ?? 0) + 1);
+  let owner = "";
+  let count = -1;
+  for (const [candidate, candidateCount] of counts) {
+    if (candidateCount > count || (candidateCount === count && candidate < owner)) {
+      owner = candidate;
+      count = candidateCount;
+    }
+  }
+  let picked: { teamKey: string; owner: string; repo: string } | null = null;
+  for (const [teamKey, mapping] of entries) {
+    if (mapping.owner !== owner) continue;
+    if (picked === null || teamKey < picked.teamKey) picked = { teamKey, owner: mapping.owner, repo: mapping.repo };
+  }
+  return picked;
 }
 
 let bootSource: KgRefreshSource | undefined;
