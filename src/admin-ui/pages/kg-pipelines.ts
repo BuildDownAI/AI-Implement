@@ -332,8 +332,11 @@ export const kgPipelinesScript = `
 
   function heldWhy(held) {
     if (held.acceptBlocked && Array.isArray(held.lostTeams) && held.lostTeams.length) return 'Why: tracker data could not be read for ' + held.lostTeams.map(function (t) { return t.team; }).join(', ') + '. Accept is blocked.';
-    if (held.cause === 'source-failed') {
-      const failed = (Array.isArray(held.sources) ? held.sources : []).filter(function (s) { return s.status === 'failed' && s.kind !== 'tracker'; }).map(function (s) { return String(s.source); });
+    // A failed non-tracker source blocks Accept whatever hold it was folded into: a no-baseline
+    // hold keeps its cause, so testing the cause alone would miss it and tell the admin to accept.
+    const failedSources = (Array.isArray(held.sources) ? held.sources : []).filter(function (s) { return s.status === 'failed' && s.kind !== 'tracker'; });
+    if (held.cause === 'source-failed' || (held.acceptBlocked && failedSources.length)) {
+      const failed = failedSources.map(function (s) { return String(s.source); });
       return 'Why: ' + (failed.length ? failed.join(', ') : 'a source') + ' failed, so the graph may be partial. Accept is blocked.';
     }
     if (held.cause === 'no-baseline') return 'Why: the database already holds a graph and there is no earlier load to compare with. Check the part counts, then accept.';
@@ -434,8 +437,11 @@ export const kgPipelinesScript = `
   window.decideKgRefresh = async function (action) {
     const missing = renderedHeld && renderedHeld.cause === 'tracker-missing';
     const teams = missing ? heldTeams(renderedHeld) : [];
+    const noBaseline = renderedHeld && renderedHeld.cause === 'no-baseline';
     const acceptPrompt = missing
       ? 'Accept the new baseline? This serves a graph whose tracker parts are missing or reduced' + (teams.length ? ' for ' + teams.join(', ') : '') + '. Review the part table first.'
+      : noBaseline
+      ? 'Accept the new baseline? This load replaces the graph already in the database, and there is no earlier load to compare it with. Review the part counts first.'
       : 'Accept the new baseline? This lands the held snapshot even though a tracked part shrank, overriding the zero-shrink/50% guard for this run. Review the part table first.';
     const prompt = action === 'accept'
       ? acceptPrompt
