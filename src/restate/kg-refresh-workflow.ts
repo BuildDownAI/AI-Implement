@@ -409,6 +409,8 @@ export interface KgRefreshWorkflowDependencies {
   /** Test seam for the runner registration retry interval; production uses five seconds. */
   servedRegistrationTickMs?: number;
   persistLastRefresh(outcome: RefreshOutcome): void;
+  /** The served graph's stamp, stored on a base-mode success record; absent stores `null`. */
+  readServedStamp?(): Promise<string | null>;
   /** The kind is decided by the workflow, never inferred from `outcome.detail`. `meta.dispatchId` is the workflow key. */
   onOutcome(kind: KgOutcomeKind, outcome: RefreshOutcome, meta: KgOutcomeMeta): void | Promise<void>;
   /** Overrides `KG_REFRESH_BOOTSTRAP_DEADLINE_MS` for a deterministic timeout test.
@@ -1234,9 +1236,18 @@ export function createKgRefreshWorkflow(deps: KgRefreshWorkflowDependencies) {
         }
         ctx.set("step", "baseline");
         await ctx.objectClient<KgRepoDefinition>({ name: "KgRepo" }, deps.kgSourceRepo).recordBaseline({ parts: report.partCounts!, at: await ctx.date.now(), triggerId }, restate.rpc.opts({ name: "baseline" }));
+        ctx.set("step", "read-served-stamp");
+        // Best effort: the import is good, so a failed read must neither fail nor retry the run.
+        const stampAfter = await ctx.run("read-served-stamp", async () => {
+          try {
+            return (await deps.readServedStamp?.()) ?? null;
+          } catch {
+            return null;
+          }
+        });
         const outcome: RefreshOutcome = {
           ok: true, at: await ctx.date.now(), detail: "Stardog import verified",
-          stampBefore: null, stampAfter: null,
+          stampBefore: null, stampAfter,
           ...(stepTable.length ? { steps: stepTable } : {}),
           ...(reportedSources.length ? { sources: reportedSources } : {}),
           ...(reportedWarnings.length ? { warnings: reportedWarnings } : {}),

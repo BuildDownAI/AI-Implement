@@ -673,6 +673,7 @@ export function createKgRefreshFixture() {
     countTriples: vi.fn(async (_target?: import("../../stardog-client.js").StardogTarget) => 42),
     countTriplesPerGraph: vi.fn<import("../../stardog-client.js").StardogClient["countTriplesPerGraph"]>(async (_target?: import("../../stardog-client.js").StardogTarget) => ({ db: "builddown-kg", graphs: [] })),
   };
+  const readServedStamp = vi.fn<() => Promise<string | null>>(async () => null);
   function resetBaseMode(): void {
     state.configuredTarget = { ...frozenTarget };
     state.beforeImportGate = undefined;
@@ -687,6 +688,7 @@ export function createKgRefreshFixture() {
     stardog.readEvents.mockReset().mockResolvedValue("done");
     stardog.countTriples.mockReset().mockResolvedValue(42);
     stardog.countTriplesPerGraph.mockReset().mockResolvedValue({ db: "builddown-kg", graphs: [] });
+    readServedStamp.mockReset().mockResolvedValue(null);
     state.baseMode = false;
     state.stardogWaitBudgetMs = undefined;
     buildEnvelopeInputs.length = 0;
@@ -705,6 +707,7 @@ export function createKgRefreshFixture() {
   const workflowDeps: Omit<Parameters<typeof createKgRefreshWorkflow>[0], "bootstrapDeadlineMs" | "totalDeadlineMs"> = {
     retentionMs: TEST_RETENTION_MS,
     stardog,
+    readServedStamp,
     stardogPollMs: 0,
     dispatchRetryInitialIntervalMs: TEST_DISPATCH_RETRY_INITIAL_INTERVAL_MS,
     rail,
@@ -882,7 +885,7 @@ export function createKgRefreshFixture() {
 
   return {
     baseVariants, startBaseVariants,
-    frozenTarget, buildEnvelopeInputs, stardogTokensUsed, stardog, packageFixture, readBaseline, baseExternalEffects,
+    frozenTarget, buildEnvelopeInputs, stardogTokensUsed, stardog, readServedStamp, packageFixture, readBaseline, baseExternalEffects,
     state,
     installHooks,
     rail,

@@ -1024,6 +1024,8 @@ Setting both intervals avoids the SDK's default ten-second cap. Restate owns the
 retries and restart recovery; the workflow has no polling loop or clock deadline.
 `stardog-verify` uses `maxRetryAttempts: 3` and compares a billed COUNT query with
 `expectedTriples`. Only then does `baseline` record the report's part counts.
+`read-served-stamp` then reads the served stamp for the success record; an error
+gives `null` and never fails or retries the refresh.
 A configuration error ends `served-triples`, `stardog-wait` and `stardog-verify` at
 once, with no retry: a missing Stardog Run token, an unconfigured client
 (`served-triples`), an import that needs token mode (`stardog-wait` only) or, in

@@ -401,6 +401,7 @@ export function createProductionKgRefreshServices(
     postOrUpdateStickyCommentFn: input.postOrUpdateStickyCommentFn,
     setCommitStatusFn: input.setCommitStatusFn,
   };
+  const readLiveStamp = async () => readServedStamp(rail, await getServedNamespace());
 
   // dispatch_log ids are numeric; the workflow keys its row by dispatch id string.
   const findJobId = input.findJobId ?? findLogIdByDispatchId;
@@ -508,6 +509,7 @@ export function createProductionKgRefreshServices(
       if (job?.status === "dispatched") updateJobStatus(job.id, "running");
     },
     persistLastRefresh: input.persistLastRefresh,
+    readServedStamp: readLiveStamp,
     onOutcome: (kind, outcome, meta) => {
       // Returned so the workflow's `outcome` step awaits (and retries) the notification.
       return Promise.resolve(input.handleKgRefreshOutcome(kind, {
@@ -540,7 +542,7 @@ export function createProductionKgRefreshServices(
       });
     },
     readStatusRecord: input.readStatusRecord,
-    readServedStamp: async () => readServedStamp(rail, await getServedNamespace()),
+    readServedStamp: readLiveStamp,
   };
 
   return {
