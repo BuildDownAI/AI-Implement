@@ -196,6 +196,15 @@ describe("kg.remote-store", () => {
     expect(JSON.stringify(result)).not.toContain("password-sentinel");
   });
 
+  it("passes in password mode with a database and no stored namespace", async () => {
+    const { kg, check } = await storedCheck();
+    kgImage.remote = true;
+    stubPasswordMode();
+    kg.setStardogValues({ db: "bd-kg-7" });
+    expect(await check.run(makeSetupCheckContext({ env: {} })))
+      .toEqual([{ state: "pass", detail: "The Stardog store values are set" }]);
+  });
+
   it("names only the token when a database and a namespace have no credential", async () => {
     const { kg, check } = await storedCheck();
     kgImage.remote = true;

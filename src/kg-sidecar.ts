@@ -27,8 +27,9 @@ const SIDECAR_PORT = 8765;
 const SIDECAR_URL = `http://127.0.0.1:${SIDECAR_PORT}/mcp`;
 
 /**
- * For a remote store, the served namespace is the stored `kg_namespace` row — the same value
- * `stardogChildEnv` gives the child. For a local graph it uses a nonempty KG_NAMESPACE first,
+ * For a remote store, the served namespace is the stored `kg_namespace` row, or in password mode
+ * the default from the database name when that row is empty — the same value `stardogChildEnv`
+ * gives the child. For a local graph it uses a nonempty KG_NAMESPACE first,
  * otherwise reads the served graph: the runtime overlay when one has been staged, else the
  * baked image — the same selection kg-refresh.ts's status() uses to read servedStamp. Used to
  * build the spine IRI for the sidecar liveness probe's kg_neighbors call (AII-648).
@@ -38,8 +39,8 @@ export async function getServedNamespace(
   kgDir: string = KG_DIR,
   runtimeDataDir: string = RUNTIME_DATA_DIR,
 ): Promise<string | null> {
-  // A base-only image has no local graph, and the sidecar child takes its namespace from the
-  // stored row. Reading the environment first would disagree with what the child serves.
+  // A base-only image has no local graph, and the sidecar child takes its namespace from
+  // getStardogValues(). Reading the environment first would disagree with what the child serves.
   if (isRemoteKgStore(kgDir)) {
     try {
       return getStardogValues().namespace || null;

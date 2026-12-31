@@ -560,6 +560,15 @@ describe("set_kg_graph_source (Restate)", () => {
     expect(fixture.restarts).toBe(1);
   });
 
+  it.each(VARIANTS.map(([label]) => label))("switches to stardog_run in password mode with no stored namespace (%s)", async (label) => {
+    const env = environments.get(label)!;
+    usePasswordModeWithoutToken();
+    setStardogValues({ namespace: "" });
+    const result = await switchSource(env, "stardog_run");
+    expect(resultBody(result)).toEqual({ switched: true, source: "stardog_run", triples: 42 });
+    expect(fixture.restarts).toBe(1);
+  });
+
   it.each(VARIANTS.map(([label]) => label))("refuses stardog_run when only the namespace is missing (%s)", async (label) => {
     const env = environments.get(label)!;
     setStardogValues({ namespace: "" });
@@ -702,6 +711,14 @@ describe("get_kg_graph_counts (Restate)", () => {
     expect(resultBody(result)).toEqual({ error: "stardog-values-missing" });
     expect(fixture.calls).toBe(0);
     expect(fixture.graphCountCalls).toBe(0);
+  });
+
+  it("counts in password mode with no stored namespace", async () => {
+    setKgGraphSourceToolDeps(kgGraphSourceDeps({ sidecarGraphPresent: () => false }));
+    usePasswordModeWithoutToken();
+    setStardogValues({ namespace: "" });
+    expect(resultBody(await callCounts())).toMatchObject({ totalTriples: 7 });
+    expect(fixture.graphCountCalls).toBe(1);
   });
 
   it("answers both rows and their total, with USER allowed through", async () => {

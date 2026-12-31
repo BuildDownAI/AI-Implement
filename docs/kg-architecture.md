@@ -44,9 +44,11 @@ records the commit in `/app/kg/.base-commit`, and `.base-only` marks this mode.
 The tar is removed, and the common start script and venv steps apply.
 
 The marker names the image's graph source: it *is* the remote store. Startup logs
-the base commit and starts the sidecar only with a stored database, a stored
+the base commit and starts the sidecar only with a stored database, a
 namespace, and a credential: a decryptable token or
-[password mode](kg-sidecar.md#serving-from-a-remote-store). Without those values,
+[password mode](kg-sidecar.md#serving-from-a-remote-store). In token mode the
+namespace must be stored; in password mode an empty one defaults from the
+database name. Without those values,
 no sidecar starts or gets probed, and `/mcp` has no KG tools. First boot seeds the database, endpoint, console,
 namespace, and encrypted token from the environment; no variable or stored row
 selects the source, only the image. Stored values govern subsequent starts; the
