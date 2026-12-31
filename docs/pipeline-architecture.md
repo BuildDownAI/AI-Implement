@@ -42,7 +42,7 @@ This is not yet a codebase-wide guarantee. The known exceptions are `src/pipelin
 | 1 | `clone` | never |
 | 2 | `reference-repos` | the envelope declares no `referenceRepos` entries |
 | 3 | `install-skills` | no `skillsRepo` configured |
-| 4 | `dependency-auth` | the mapping has no Dependency Token Scope set |
+| 4 | `dependency-auth` | the mapping has no Dependency Token Scope set (a base-mode KG refresh, in `pipelines/kg-refresh.yml`, always runs it) |
 | 5 | `install` | never (internally no-ops for a mounted workspace, a repo with no `package.json`, or `packageManager: none`) |
 | 6 | `setup` | no `setup:` hook in `WORKFLOW.md` front matter |
 | 7 | `feedback-loop` | never |

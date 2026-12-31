@@ -441,7 +441,7 @@ export function createProductionKgRefreshServices(
         kgSourceRepo: repository,
         issueIdentifier,
         runnerCallbackUrl: config.runnerCallbackBaseUrl ?? undefined,
-        dependencyTokenScope: findKgMapping(repository)?.[1]?.dependencyTokenScope ?? undefined,
+        dependencyTokenScope: baseMode ? "installation" : findKgMapping(repository)?.[1]?.dependencyTokenScope ?? undefined,
         ...(baseMode && input.source?.mode === "base"
           ? {
             ...input.source, kgBaseMode: true as const,

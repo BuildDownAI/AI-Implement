@@ -342,7 +342,6 @@ export const getTenantHealth = tool(
             githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
             kgSourceRepo: `${basePicked.owner}/${basePicked.repo}`,
             kgBaseMode: true,
-            dependencyTokenScope: getMappings()[basePicked.teamKey]?.dependencyTokenScope ?? undefined,
             kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
           })
         : null)
@@ -352,7 +351,6 @@ export const getTenantHealth = tool(
             githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
             kgSourceRepo,
             kgBaseMode: false,
-            dependencyTokenScope: Object.values(getMappings()).find(m => `${m.owner}/${m.repo}` === kgSourceRepo)?.dependencyTokenScope ?? undefined,
             kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
           })
         : null;

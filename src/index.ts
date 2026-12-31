@@ -174,7 +174,7 @@ import {
 import { applyVolumeSnapshotRetention, applyVolumeSnapshotRetentionAtBoot } from "./fly-volumes.js";
 import { createProductionReviewFixServices, withReviewFixRestateIdentityKey } from "./restate/review-fix-production.js";
 import { sweepOnRegistered } from "./webhook-redelivery.js";
-import { findKgMapping, createKgFindRunByTitle, createProductionKgRefreshServices, bindKeptMachineFly } from "./restate/kg-refresh-production.js";
+import { createKgFindRunByTitle, createProductionKgRefreshServices, bindKeptMachineFly } from "./restate/kg-refresh-production.js";
 import { createKgRepo } from "./restate/kg-repo.js";
 import { IMPLEMENTATION_CONTEXT_BASE_BRANCH_KEY, IMPLEMENTATION_CONTEXT_BASE_BRANCH_FIELD_VALUE_KEY, IMPLEMENTATION_CONTEXT_RUNNER_MODE_KEY, IMPLEMENTATION_CONTEXT_GROUPING_PARENT_KEY, IMPLEMENTATION_CONTEXT_ISSUE_MODELS_KEY, createProductionImplementationRunServices } from "./restate/implementation-run-production.js";
 import { createImplementationAdmissionTerminationHook, createImplementationRunIngressClient } from "./restate/implementation-run-client.js";
@@ -3632,19 +3632,17 @@ export function handleReviewPublicationRequest(
 }
 
 /**
- * Base-mode credential preflight: probes the project the next refresh would pick, with that
- * project's dependency scope. No project is not a failure — the trigger's own gate refuses it.
+ * Base-mode credential preflight: probes the project the next refresh would pick. No project is
+ * not a failure — the trigger's own gate refuses it.
  */
 export async function kgBaseRunPreflight(config: Pick<AppConfig, "githubAppId" | "githubAppPrivateKey">) {
-  const mappings = getMappings();
-  const picked = pickKgRunProject(mappings);
+  const picked = pickKgRunProject(getMappings());
   if (!picked) return { ok: true, checkedAt: Date.now(), results: [] };
   return runKgRefreshPreflight({
     githubAppId: config.githubAppId,
     githubAppPrivateKey: config.githubAppPrivateKey,
     kgSourceRepo: `${picked.owner}/${picked.repo}`,
     kgBaseMode: true,
-    dependencyTokenScope: mappings[picked.teamKey]?.dependencyTokenScope ?? undefined,
     kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
   });
 }
@@ -3753,6 +3751,7 @@ export function startServer(
           githubAppId: config.githubAppId,
           githubAppPrivateKey: config.githubAppPrivateKey,
           resolveMapping: (key) => getMappings()[key],
+          kgBaseMode: getBootKgRefreshSource()?.mode === "base",
         });
         res.writeHead(result.status, { "Content-Type": "application/json" });
         res.end(JSON.stringify(result.body));
@@ -4910,7 +4909,6 @@ async function main(): Promise<void> {
         githubAppPrivateKey: config.githubAppPrivateKey,
         kgSourceRepo,
         kgBaseMode: false,
-        dependencyTokenScope: findKgMapping(kgSourceRepo)?.[1]?.dependencyTokenScope ?? undefined,
         kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
       }),
     })

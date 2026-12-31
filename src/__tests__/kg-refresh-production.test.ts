@@ -489,6 +489,12 @@ describe("buildEnvelope", () => {
     expect(envelope).not.toHaveProperty("kgAccept" + "NewBaseline");
     expect(envelope).not.toHaveProperty("kgBaseline" + "Actor");
   });
+
+  it("omits the token scope from a customer-mode envelope when the KG mapping has none", () => {
+    kgMappings.current = { AII: { owner: "acme", repo: "kg" } };
+    createProductionKgRefreshServices(makeInput());
+    expect(capturedWorkflowDeps.current!.buildEnvelope({ triggerId: "t-1" }, "KG")).not.toHaveProperty("dependencyTokenScope");
+  });
 });
 
 describe("deriveMachineNonce", () => {
@@ -1188,6 +1194,15 @@ describe("base production composition", () => {
     const tokens = deps.mintRunTokens({ dispatchId: "base-dispatch", ttlSeconds: 600 }, record);
     const verified = verifyRunToken(tokens.publicationToken, "secret", "publication", { consume: false });
     expect(verified.ok && verified.claims.repository).toBe("acme/kg");
+  });
+
+  it("asks for the installation scope when the picked project has none", async () => {
+    await testDb({ mode: "memory" });
+    kgMappings.current = { AII: { owner: "acme", repo: "kg" } };
+    createProductionKgRefreshServices(makeInput({ source: baseSource, resolveExecutionMode: () => "local-docker" }));
+    const deps = capturedWorkflowDeps.current!;
+    const record = deps.resolveDispatchRecord("base-dispatch");
+    expect(deps.buildEnvelope({ triggerId: "base-dispatch", baseMode: true }, "KG", record).dependencyTokenScope).toBe("installation");
   });
 
   it("uses one project for the whole refresh: a project added after resolve changes nothing", async () => {
