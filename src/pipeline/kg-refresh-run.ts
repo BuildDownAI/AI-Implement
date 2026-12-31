@@ -174,6 +174,7 @@ export function resolveKgRefreshInputs(env: NodeJS.ProcessEnv): {
   dependencyTokenScope: "installation" | undefined;
   kgDryRun: boolean;
   baseline?: import("../run-config.js").KgSnapshotBaseline;
+  kgServedTriples?: number;
   kgBaseMode?: true;
   kgNamespace?: string;
   kgCodeRepo?: string;
@@ -193,7 +194,7 @@ export function resolveKgRefreshInputs(env: NodeJS.ProcessEnv): {
   let maxTurns: number | undefined;
   let dependencyTokenScope: "installation" | undefined;
   let kgDryRun = false;
-  let baseFields: Pick<RunConfigV1, "baseline" | "kgBaseMode" | "kgNamespace" | "kgCodeRepo" | "kgGraphName" | "kgGraphLabel" | "kgSourcesYml" | "kgStardogDb"> = {};
+  let baseFields: Pick<RunConfigV1, "baseline" | "kgServedTriples" | "kgBaseMode" | "kgNamespace" | "kgCodeRepo" | "kgGraphName" | "kgGraphLabel" | "kgSourcesYml" | "kgStardogDb"> = {};
   let agentConfig: ResolvedAgentSnapshotV1 | undefined;
 
   if (rawConfig) {
@@ -209,7 +210,7 @@ export function resolveKgRefreshInputs(env: NodeJS.ProcessEnv): {
       }
       dependencyTokenScope = cfg.dependencyTokenScope;
       kgDryRun = cfg.kgDryRun === true;
-      baseFields = { baseline: cfg.baseline, kgBaseMode: cfg.kgBaseMode, kgNamespace: cfg.kgNamespace, kgCodeRepo: cfg.kgCodeRepo, kgGraphName: cfg.kgGraphName, kgGraphLabel: cfg.kgGraphLabel, kgSourcesYml: cfg.kgSourcesYml, kgStardogDb: cfg.kgStardogDb };
+      baseFields = { baseline: cfg.baseline, kgServedTriples: cfg.kgServedTriples, kgBaseMode: cfg.kgBaseMode, kgNamespace: cfg.kgNamespace, kgCodeRepo: cfg.kgCodeRepo, kgGraphName: cfg.kgGraphName, kgGraphLabel: cfg.kgGraphLabel, kgSourcesYml: cfg.kgSourcesYml, kgStardogDb: cfg.kgStardogDb };
       agentConfig = cfg.agentConfig;
     } catch (err) {
       // An opted-in envelope is authoritative: malformed configured input never degrades to the legacy
@@ -265,7 +266,7 @@ export async function runKgRefresh(opts: RunKgRefreshOptions = {}): Promise<RunK
     maxTurns,
     dependencyTokenScope,
     kgDryRun: kgDryRunFromConfig,
-    baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
+    baseline, kgServedTriples, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
     agentConfig,
   } = resolveKgRefreshInputs(process.env);
 
@@ -307,7 +308,7 @@ export async function runKgRefresh(opts: RunKgRefreshOptions = {}): Promise<RunK
       dependencyTokenScope,
       kgRunStartedAt: Date.now(),
       kgDryRun,
-      baseline, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
+      baseline, kgServedTriples, kgBaseMode, kgNamespace, kgCodeRepo, kgGraphName, kgGraphLabel, kgSourcesYml, kgStardogDb,
     },
     configured
       ? configured.createExecutor({

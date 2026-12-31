@@ -59,36 +59,57 @@ describe("KgRefresh durable workflow — decision hold", () => {
       await stopAll(baseEnvs);
       await stopAll(heldEnvs);
     });
-    it.each(baseVariants.map(([label]) => label))("base reports enter a hold without a PR and accept it (%s)", async label => {
-      const env = baseEnvFor(label);
-      state.baseMode = true;
-      try {
-        const trigger = await triggerViaKgRepo(env.baseUrl(), {}, KG_BASE_RUN_KEY);
-        const triggerId = (trigger as { triggerId: string }).triggerId;
-        makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
-        await workflowDispatched(triggerId);
-        const done = attachWorkflow<RefreshOutcome>(env.baseUrl(), "KgRefresh", triggerId);
-        const beforeEffects = baseExternalEffects();
-        const beforeFetch = state.fetchTarballCallCount;
-        const dir = packageFixture(triggerId);
-        await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: false, failureCode: "KG_SNAPSHOT_HELD", partCounts: { issues: 37, projects: 5 } });
-        expect(await done).toMatchObject({ held: true, conclusion: "awaiting_decision" });
-        expect(existsSync(dir)).toBe(true);
-        expect(stardog.startImport).not.toHaveBeenCalled();
-        expect(await kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY)).toMatchObject({ held: { snapshotPr: null } });
-        state.configuredTarget = { db: "changed-db", graphName: "changed-graph" };
-        const decided = await callObject<{ triggerId: string }>(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "decide", { triggerId, action: "accept", actor: "admin@example.com" });
-        await eventually(() => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'KgRefresh' AND target_service_key = '${decided.triggerId}'`), rows => rows.length > 0, { label: "base decision run delivered" });
-        expect(await attachWorkflow<RefreshOutcome>(env.baseUrl(), "KgRefresh", decided.triggerId)).toMatchObject({ ok: true, detail: "Stardog import verified" });
-        await eventually(() => kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY), value => value === null, { label: "base hold released" });
-        expect(await readBaseline(env)).toEqual({ parts: { issues: 37, projects: 5 }, triggerId: decided.triggerId, at: expect.any(Number) });
-        expect(stardog.startImport.mock.calls).toEqual([[dir, ["kit.yaml", "ontology.ttl", "data/issues.nt"], frozenTarget]]);
-        expect(stardog.countTriples.mock.calls.at(-1)).toEqual([frozenTarget]);
-        expect(existsSync(join(state.dataRoot, "stardog"))).toBe(false);
-        expect(baseExternalEffects()).toEqual(beforeEffects);
-        expect(state.fetchTarballCallCount).toBe(beforeFetch);
-      } finally { state.baseMode = false; }
-    });
+    // A base hold from a shrink and one from a full database with no baseline (AII-2639) take the same
+    // decision path: both carry a cause, and both leave Accept open because no team or source was lost.
+    const BASE_HOLD_REPORTS = [
+      ["a shrink report", { ok: false, failureCode: "KG_SNAPSHOT_HELD", partCounts: { issues: 37, projects: 5 } }],
+      ["a no-baseline report", { ok: false, failureCode: "KG_SNAPSHOT_HELD", cause: "no-baseline", acceptBlocked: false, partCounts: { issues: 37, projects: 5 } }],
+    ] as const;
+
+    it.each(baseVariants.flatMap(([label]) => BASE_HOLD_REPORTS.map(([reportName, report]) => [label, reportName, report] as const)))(
+      "base reports enter a hold without a PR and accept it (%s: %s)",
+      async (label, _reportName, report) => {
+        const env = baseEnvFor(label);
+        state.baseMode = true;
+        try {
+          // The env is shared across this describe, and an earlier accepted hold records a baseline.
+          // Clear the object state so each case starts as a genuine no-baseline run, which is the
+          // condition that makes the orchestrator count the served triples (AII-2639).
+          await setObjectStates(env.adminAPIBaseUrl(), "KgRepo", KG_BASE_RUN_KEY, {});
+          const trigger = await triggerViaKgRepo(env.baseUrl(), {}, KG_BASE_RUN_KEY);
+          const triggerId = (trigger as { triggerId: string }).triggerId;
+          makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+          await workflowDispatched(triggerId);
+          // The gate run had no baseline, so the orchestrator counted the served triples once before the dispatch.
+          expect(stardog.countTriplesPerGraph).toHaveBeenCalledTimes(1);
+          const done = attachWorkflow<RefreshOutcome>(env.baseUrl(), "KgRefresh", triggerId);
+          const beforeEffects = baseExternalEffects();
+          const beforeFetch = state.fetchTarballCallCount;
+          const dir = packageFixture(triggerId);
+          await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", report);
+          expect(await done).toMatchObject({ held: true, conclusion: "awaiting_decision" });
+          expect(existsSync(dir)).toBe(true);
+          expect(stardog.startImport).not.toHaveBeenCalled();
+          // The stored cause is the report's own, and Accept is not blocked.
+          expect(await kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY)).toMatchObject({
+            held: { snapshotPr: null, cause: "cause" in report ? report.cause : "shrink", acceptBlocked: false },
+          });
+          state.configuredTarget = { db: "changed-db", graphName: "changed-graph" };
+          const decided = await callObject<{ triggerId: string }>(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "decide", { triggerId, action: "accept", actor: "admin@example.com" });
+          await eventually(() => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'KgRefresh' AND target_service_key = '${decided.triggerId}'`), rows => rows.length > 0, { label: "base decision run delivered" });
+          expect(await attachWorkflow<RefreshOutcome>(env.baseUrl(), "KgRefresh", decided.triggerId)).toMatchObject({ ok: true, detail: "Stardog import verified" });
+          await eventually(() => kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY), value => value === null, { label: "base hold released" });
+          expect(await readBaseline(env)).toEqual({ parts: { issues: 37, projects: 5 }, triggerId: decided.triggerId, at: expect.any(Number) });
+          expect(stardog.startImport.mock.calls).toEqual([[dir, ["kit.yaml", "ontology.ttl", "data/issues.nt"], frozenTarget]]);
+          expect(stardog.countTriples.mock.calls.at(-1)).toEqual([frozenTarget]);
+          // The accepted hold resumes from the gate's journal, so it never counts the served triples again.
+          expect(stardog.countTriplesPerGraph).toHaveBeenCalledTimes(1);
+          expect(existsSync(join(state.dataRoot, "stardog"))).toBe(false);
+          expect(baseExternalEffects()).toEqual(beforeEffects);
+          expect(state.fetchTarballCallCount).toBe(beforeFetch);
+        } finally { state.baseMode = false; }
+      },
+    );
 
     it.each(baseVariants.map(([label]) => label))("refuses legacy held packages without a frozen target before importing (%s)", async label => {
       const env = baseEnvFor(label);

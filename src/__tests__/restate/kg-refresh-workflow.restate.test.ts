@@ -185,6 +185,119 @@ describe("KgRefresh durable workflow", () => {
     }
   });
 
+  it.each(baseVariants.map(([label]) => label))("a live base run with no baseline counts served triples once and sends the sum without Stardog's own graphs (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    stardog.countTriplesPerGraph.mockResolvedValueOnce({ db: frozenTarget.db, graphs: [
+      { graph: "urn:issues", triples: 10 },
+      { graph: "tag:builddown:kg:cards", triples: 5 },
+      { graph: "tag:stardog:api:context:schema", triples: 7 },
+    ] });
+    const done = runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
+    await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, (ok) => ok, { label: "base dispatch" });
+    const sent = dispatchedEnvelopes.find((e) => e.dispatchId === triggerId)!.envelope;
+    expect(sent.kgServedTriples).toBe(15);
+    expect(stardog.countTriplesPerGraph).toHaveBeenCalledTimes(1);
+    expect(stardog.countTriplesPerGraph.mock.calls[0]).toEqual([frozenTarget]);
+    const names = await journalEntryNames(env.adminAPIBaseUrl(), await runInvocationId(env, triggerId));
+    expect(names.indexOf("envelope")).toBeLessThan(names.indexOf("served-triples"));
+    expect(names.indexOf("served-triples")).toBeLessThan(names.indexOf("dispatch-1"));
+    await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: false, guardVerdict: "refused", failureCode: "KG_SOURCE_FAILED" });
+    expect((await done).ok).toBe(false);
+  }, 30_000);
+
+  it.each(baseVariants.map(([label]) => label))("a database holding only Stardog's own graphs sends 0 (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    stardog.countTriplesPerGraph.mockResolvedValueOnce({ db: frozenTarget.db, graphs: [
+      { graph: "tag:stardog:api:context:schema", triples: 7 },
+      { graph: "tag:stardog:api:context:default", triples: 3 },
+    ] });
+    const done = runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
+    await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, (ok) => ok, { label: "base dispatch" });
+    expect(dispatchedEnvelopes.find((e) => e.dispatchId === triggerId)!.envelope.kgServedTriples).toBe(0);
+    await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: false, guardVerdict: "refused", failureCode: "KG_SOURCE_FAILED" });
+    await done;
+  }, 30_000);
+
+  it.each(baseVariants.map(([label]) => label))("does not count for a run with a baseline or a dry run (%s)", async label => {
+    const env = baseEnvFor(label);
+    // A run with a baseline compares against it, so it needs no count.
+    const withBaseline = newTriggerId();
+    makeScenario(withBaseline, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    const baselineDone = runWorkflow(env.baseUrl(), withBaseline, { baseMode: true, baseline: { parts: { "issue.nt": 12 }, at: 123, triggerId: "loaded" } });
+    await eventually(() => scenarios.get(withBaseline)!.dispatchCalls === 1, (ok) => ok, { label: "baseline dispatch" });
+    expect(dispatchedEnvelopes.find((e) => e.dispatchId === withBaseline)!.envelope).not.toHaveProperty("kgServedTriples");
+    await callWorkflow(env.baseUrl(), "KgRefresh", withBaseline, "report", { ok: false, guardVerdict: "refused", failureCode: "KG_SOURCE_FAILED" });
+    await baselineDone;
+    // A dry run publishes nothing.
+    const dry = newTriggerId();
+    makeScenario(dry, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    const dryDone = runWorkflow(env.baseUrl(), dry, { baseMode: true, dryRun: true });
+    await eventually(() => scenarios.get(dry)!.dispatchCalls === 1, (ok) => ok, { label: "dry-run dispatch" });
+    expect(dispatchedEnvelopes.find((e) => e.dispatchId === dry)!.envelope).not.toHaveProperty("kgServedTriples");
+    await callWorkflow(env.baseUrl(), "KgRefresh", dry, "report", { ok: true, guardVerdict: "clean" });
+    await dryDone;
+    expect(stardog.countTriplesPerGraph).not.toHaveBeenCalled();
+  }, 60_000);
+
+  it.each(VARIANTS.map(([label]) => label))("a customer-mode run does not count (%s)", async label => {
+    const env = envFor(label);
+    const triggerId = newTriggerId();
+    makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "github-actions" });
+    const done = runWorkflow(env.baseUrl(), triggerId);
+    await eventually(() => scenarios.get(triggerId)!.dispatchCalls === 1, (ok) => ok, { label: "customer dispatch" });
+    expect(dispatchedEnvelopes.find((e) => e.dispatchId === triggerId)!.envelope).not.toHaveProperty("kgServedTriples");
+    await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", SUCCESS_REPORT);
+    await done;
+    expect(stardog.countTriplesPerGraph).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it.each(baseVariants.map(([label]) => label))("a dispatch retry sends the same served-triples count and does not count again (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    const scenario = makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    dispatchThrowOnce.add(triggerId);
+    stardog.countTriplesPerGraph.mockResolvedValueOnce({ db: frozenTarget.db, graphs: [{ graph: "urn:issues", triples: 15 }] });
+    const done = runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
+    await eventually(() => scenario.dispatchCalls >= 2, (ok) => ok, { label: "dispatch retry" });
+    const seen = dispatchedEnvelopes.filter((e) => e.dispatchId === triggerId);
+    expect(seen).toHaveLength(2);
+    expect(seen[0].envelope.kgServedTriples).toBe(15);
+    expect(seen[1].envelope.kgServedTriples).toBe(15);
+    expect(stardog.countTriplesPerGraph).toHaveBeenCalledTimes(1);
+    await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: false, guardVerdict: "refused", failureCode: "KG_SOURCE_FAILED" });
+    await done;
+  }, 40_000);
+
+  it.each(baseVariants.map(([label]) => label))("a served-triples count that fails every attempt ends the run before any dispatch (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    stardog.countTriplesPerGraph.mockRejectedValue(new Error("Stardog count is unavailable"));
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
+    expect(outcome).toMatchObject({ ok: false, conclusion: "workflow_error", detail: "Stardog count is unavailable" });
+    // A small, fixed number of attempts, and no dispatch or machine claim after them.
+    expect(stardog.countTriplesPerGraph).toHaveBeenCalledTimes(3);
+    expect(dispatchedIds).not.toContain(triggerId);
+    expect(claimCalls).not.toContain(triggerId);
+    expect(dispatchedEnvelopes.some((e) => e.dispatchId === triggerId)).toBe(false);
+  }, 30_000);
+
+  it.each(baseVariants.map(([label]) => label))("a missing Stardog client ends the run before any dispatch, never as a count of 0 (%s)", async label => {
+    const env = baseEnvFor(label);
+    const triggerId = newTriggerId();
+    makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+    state.stardogMissing = true;
+    const outcome = await runWorkflow(env.baseUrl(), triggerId, { baseMode: true });
+    expect(outcome).toMatchObject({ ok: false, conclusion: "workflow_error", detail: "Stardog client is not configured" });
+    expect(stardog.countTriplesPerGraph).not.toHaveBeenCalled();
+    expect(dispatchedIds).not.toContain(triggerId);
+    expect(claimCalls).not.toContain(triggerId);
+  }, 30_000);
+
   it.each(baseVariants.map(([label]) => label))("base passes a direct load's journaled ids to the wait step (%s)", async label => {
     const env = baseEnvFor(label);
     const triggerId = newTriggerId();

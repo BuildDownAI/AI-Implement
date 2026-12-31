@@ -7288,9 +7288,32 @@ describe("runKgRefresh stage configuration", () => {
 describe("base-mode runner", () => {
   it("preserves every base field through the envelope and input resolver", () => {
     const fields = { baseline: { parts: { "a.nt": 100 }, at: 123, triggerId: "last-load" }, kgBaseMode: true as const, kgNamespace: "https://kg.example/", kgCodeRepo: "acme/code", kgGraphName: "graph", kgGraphLabel: "Graph", kgStardogDb: "database" };
-    const encoded = encodeRunConfig(buildKgRefreshRunConfig({ kgSourceRepo: "acme/code", issueIdentifier: "KG", ...fields }));
-    expect(decodeRunConfig(encoded)).toMatchObject(fields);
-    expect(resolveKgRefreshInputs({ AI_IMPLEMENT_RUN_CONFIG: encoded, GITHUB_OWNER: "acme", GITHUB_REPO: "code", GITHUB_TOKEN: "token" })).toMatchObject(fields);
+    // The builder does not take the count (the workflow adds it after the envelope), so spread it over the built config.
+    const encoded = encodeRunConfig({ ...buildKgRefreshRunConfig({ kgSourceRepo: "acme/code", issueIdentifier: "KG", ...fields }), kgServedTriples: 1234 });
+    expect(decodeRunConfig(encoded)).toMatchObject({ ...fields, kgServedTriples: 1234 });
+    expect(resolveKgRefreshInputs({ AI_IMPLEMENT_RUN_CONFIG: encoded, GITHUB_OWNER: "acme", GITHUB_REPO: "code", GITHUB_TOKEN: "token" })).toMatchObject({ ...fields, kgServedTriples: 1234 });
+  });
+  it("puts kgServedTriples from the envelope into the pipeline context", async () => {
+    const dir = testDir("served-triples-context");
+    vi.stubEnv("GITHUB_OWNER", "acme");
+    vi.stubEnv("GITHUB_REPO", "kg");
+    vi.stubEnv("GITHUB_TOKEN", "token");
+    // 0 is a real count (an empty database), so it must survive as 0 and not read as absent.
+    vi.stubEnv("AI_IMPLEMENT_RUN_CONFIG", encodeRunConfig({ ...buildKgRefreshRunConfig({ kgSourceRepo: "acme/kg", issueIdentifier: "KG", kgBaseMode: true }), kgServedTriples: 0 }));
+    let seen: number | undefined;
+    try {
+      const result = await runKgRefresh({
+        workspaceDir: dir, reporter: noopReporter,
+        stepsOverride: {
+          clone: makeStepModule({ workspaceDir: dir }),
+          dependencyAuth: makeStepModule({ acquired: false }),
+          kgScopeReconcile: makeStepModule(), kgTrackerData: makeStepModule(), kgIngest: makeStepModule(),
+          kgSnapshotPush: { run: async (ctx: PipelineContext) => { seen = ctx.data.kgServedTriples; return { snapshotPushed: false }; } },
+        },
+      });
+      expect(result.exitCode).toBe(0);
+      expect(seen).toBe(0);
+    } finally { vi.unstubAllEnvs(); }
   });
   it("ingests with the baked venv and no embeddings or dependency installation", async () => {
     const workspaceDir = "/base-workspace";
@@ -7448,6 +7471,70 @@ describe("base snapshot baseline", () => {
     const result = await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored", dryRun }, noopReporter);
     expect(result).toMatchObject({ guardVerdict: "clean", partTable: [{ part: "issue.nt", prev: "missing", new: "1" }] });
     expect(send).toHaveBeenCalledTimes(dryRun ? 0 : 1);
+  });
+
+  it.each([["zero", 0], ["absent", undefined]] as const)("does not hold a live first load when kgServedTriples is %s", async (_label, served) => {
+    const dir = testDir("baseline-served-empty");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
+    const ctx = makeContext({ kgBaseMode: true, ...(served === undefined ? {} : { kgServedTriples: served }) });
+    ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 1 });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    expect(await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter))
+      .toMatchObject({ guardVerdict: "clean", partTable: [{ part: "issue.nt", prev: "missing", new: "1" }] });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("holds a live first load when the database already holds triples, and lets Accept through", async () => {
+    const dir = testDir("baseline-served-nonempty");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n".repeat(3));
+    const ctx = makeContext({ kgBaseMode: true, kgServedTriples: 987654 });
+    ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 3 });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    const log = vi.spyOn(console, "log");
+    try {
+      const error = await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter).catch(e => e);
+      expect(error).toBeInstanceOf(KgSnapshotHeldError);
+      expect(error).toMatchObject({ code: "KG_SNAPSHOT_HELD", cause: "no-baseline", acceptBlocked: false });
+      expect(error.message).toContain("987654");
+      expect(error.message).toContain("no earlier load is stored to compare with");
+      // The package is sent, so Accept has something to import.
+      expect(send).toHaveBeenCalledOnce();
+      const report = log.mock.calls.map(args => args.join(" ")).find(line => line.includes("Guard verdict")) ?? "";
+      expect(report).toContain("Stardog already holds a graph and no earlier load is stored to compare with");
+      expect(report).not.toContain("a shrink waits");
+    } finally { log.mockRestore(); }
+  });
+
+  it("holds a no-baseline run as tracker-missing first when a tracker team failed, blocking Accept", async () => {
+    const dir = testDir("baseline-served-tracker");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
+    const ctx = makeContext({ kgBaseMode: true, kgServedTriples: 987654 });
+    ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 1, failedTeams: ["AII"] });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    const error = await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter).catch(e => e);
+    expect(error).toBeInstanceOf(KgSnapshotHeldError);
+    expect(error).toMatchObject({ code: "KG_SNAPSHOT_HELD", cause: "tracker-missing", acceptBlocked: true });
+    expect(error.message).toContain("AII");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not hold a dry run when the database already holds triples, and sends no package", async () => {
+    const dir = testDir("baseline-served-dry");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
+    const ctx = makeContext({ kgBaseMode: true, kgServedTriples: 987654 });
+    ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 1 });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    expect(await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored", dryRun: true }, noopReporter))
+      .toMatchObject({ guardVerdict: "clean" });
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("does not hold a first load whose tracker fetch reported no named team", async () => {

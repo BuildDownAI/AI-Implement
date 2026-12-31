@@ -526,6 +526,15 @@ it("explains a hold blocked by a non-tracker source failure", async () => {
   expect(text).not.toContain("a snapshot part shrank past the guard");
 });
 
-it("carries no no-baseline explanation", () => {
-  expect(kgPipelinesScript).not.toContain("no-baseline");
+it("explains a no-baseline hold", async () => {
+  expect(kgPipelinesScript).toContain("no-baseline");
+  const held = { cause: "no-baseline", acceptBlocked: false, lostTeams: [], partTable: [], decideBy: Date.now() + 60000 };
+  const { win, doc } = mount(async () => response(200, { stage: "awaiting-decision", currentRun: { triggerId: "first", held, decisions: ["accept", "cancel"] } }));
+  win.setStatusBadge = () => {};
+  await win.loadKgStatus();
+  const text = doc.getElementById("kg-current-run")!.textContent;
+  expect(text).toContain("the database already holds a graph");
+  expect(text).toContain("no earlier load to compare with");
+  expect(text).toContain("Check the part counts, then accept.");
+  expect(text).not.toContain("a snapshot part shrank past the guard");
 });

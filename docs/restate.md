@@ -951,6 +951,16 @@ The boot-resolved refresh identity uses the fixed `kg-base` `KgRepo` key in base
 ### Base refresh Stardog steps
 
 `KgRefresh` shares one cancellation commit point before merge or Stardog import.
+`served-triples` runs before the dispatch, not in the import. A live base-mode run
+with no baseline counts every named graph of the run's frozen target with one
+`ctx.run` step (`countTriplesPerGraph`), and the dispatch envelope carries the sum
+of the graphs whose name does not start with `tag:stardog:`. It uses
+`maxRetryAttempts: 3`, spaced by the same poll interval as `stardog-ready`, so a
+slow endpoint is not given up in under a second. The number is journaled: a
+dispatch retry or a replay sends the same number and never counts again. When every
+attempt fails, the run ends as `workflow_error` before the dispatch; a run never
+starts with an unknown count. A dry run, a run with a baseline, a resumed hold and
+a customer-mode run do not count.
 `stardog-ready` signs in (in token mode that is all it does; in password mode it
 then sends one `ASK {}` query to the database of the refresh's frozen target),
 retrying every 30 seconds for up to ten minutes
@@ -1014,10 +1024,11 @@ Setting both intervals avoids the SDK's default ten-second cap. Restate owns the
 retries and restart recovery; the workflow has no polling loop or clock deadline.
 `stardog-verify` uses `maxRetryAttempts: 3` and compares a billed COUNT query with
 `expectedTriples`. Only then does `baseline` record the report's part counts.
-A configuration error ends `stardog-wait` and `stardog-verify` at once, with no
-retry: a missing Stardog Run token, an import that needs token mode
-(`stardog-wait` only) or, in password mode, a query address that is not a valid
-HTTPS URL. Each other error keeps the step's retry options.
+A configuration error ends `served-triples`, `stardog-wait` and `stardog-verify` at
+once, with no retry: a missing Stardog Run token, an unconfigured client
+(`served-triples`), an import that needs token mode (`stardog-wait` only) or, in
+password mode, a query address that is not a valid HTTPS URL. Each other error
+keeps the step's retry options.
 Failures end `stardog-import-failed` without changing the baseline. Only failures
 after `stardog-import` returns (wait or verify), and a failure after an accepted
 clear, include the warning that Stardog has no good graph until a new import

@@ -125,6 +125,8 @@ export interface PipelineContextData {
   kgDryRun?: boolean;
   kgRunStartedAt?: number;
   baseline?: import("../run-config.js").KgSnapshotBaseline;
+  /** The triples the target Stardog database already held at dispatch, from the run envelope (AII-2639). */
+  kgServedTriples?: number;
   kgBaseMode?: true;
   kgNamespace?: string;
   kgCodeRepo?: string;
