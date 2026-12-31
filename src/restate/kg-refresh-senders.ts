@@ -61,7 +61,9 @@ export interface KgRefreshSenderDeps {
 export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExecutionMode, KgRefreshSender> {
   const { config } = deps;
 
-  const sourceRepo = () => {
+  const sourceRepo = (input: KgRefreshSendInput) => {
+    // Base mode runs under the project the `resolve` step journaled; the boot key is not a repository.
+    if (input.envelope.kgBaseMode === true) return parseKgSourceRepo(input.envelope.kgCodeRepo);
     if (!config.kgSourceRepo) throw new Error("KG_SOURCE_REPO not configured");
     return parseKgSourceRepo(config.kgSourceRepo);
   };
@@ -90,7 +92,7 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       return { outcome: "rejected", jobId: null, executionMode, reason: "FLY_SESSIONS_TOKEN or FLY_SESSIONS_APP is not configured" };
     }
     const machineNonce = requireNonce(input);
-    const repo = sourceRepo();
+    const repo = sourceRepo(input);
     // Narrow mint first: a failure aborts the launch with no fallback to the broad token.
     const bootToken = await repoBootToken(repo);
     const baseMode = input.envelope.kgBaseMode === true;
@@ -197,7 +199,7 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       );
     }
     const machineNonce = requireNonce(input);
-    const repo = sourceRepo();
+    const repo = sourceRepo(input);
     const bootToken = await repoBootToken(repo);
     const baseMode = input.envelope.kgBaseMode === true;
     const defaultBranch = baseMode ? "main" : (await deps.fetchDefaultBranch(
@@ -248,7 +250,7 @@ export function createKgRefreshSenders(deps: KgRefreshSenderDeps): Record<KgExec
       return { outcome: "rejected", jobId: null, executionMode, reason: "envelope carries model authentication" };
     }
     if (input.envelope.kgBaseMode) return { outcome: "rejected", jobId: null, executionMode, reason: "base-mode-needs-fly-or-local" };
-    const repo = sourceRepo();
+    const repo = sourceRepo(input);
     const encoded = encodeRunConfig(input.envelope);
     const { token } = await deps.mintToken(config.githubAppId, config.githubAppPrivateKey, repo.owner);
     const defaultBranch = await deps.fetchDefaultBranch(token, repo.owner, repo.repo).catch(() => "main");

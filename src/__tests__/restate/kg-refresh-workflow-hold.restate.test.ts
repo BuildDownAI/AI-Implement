@@ -22,6 +22,7 @@ import {
   KG_SOURCE_REPO, NEW_STAMP, STATUS_LATCH_MAX_MS,
   boundedLatch, createKgRefreshFixture,
 } from "./kg-refresh-workflow-fixture.js";
+import { KG_BASE_RUN_KEY } from "../../kg-refresh-source.js";
 
 describe("KgRefresh durable workflow — decision hold", () => {
   const f = createKgRefreshFixture();
@@ -62,7 +63,7 @@ describe("KgRefresh durable workflow — decision hold", () => {
       const env = baseEnvFor(label);
       state.baseMode = true;
       try {
-        const trigger = await triggerViaKgRepo(env.baseUrl());
+        const trigger = await triggerViaKgRepo(env.baseUrl(), {}, KG_BASE_RUN_KEY);
         const triggerId = (trigger as { triggerId: string }).triggerId;
         makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
         await workflowDispatched(triggerId);
@@ -74,12 +75,12 @@ describe("KgRefresh durable workflow — decision hold", () => {
         expect(await done).toMatchObject({ held: true, conclusion: "awaiting_decision" });
         expect(existsSync(dir)).toBe(true);
         expect(stardog.startImport).not.toHaveBeenCalled();
-        expect(await kgRepoStatus(env.baseUrl())).toMatchObject({ held: { snapshotPr: null } });
+        expect(await kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY)).toMatchObject({ held: { snapshotPr: null } });
         state.configuredTarget = { db: "changed-db", graphName: "changed-graph" };
-        const decided = await callObject<{ triggerId: string }>(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "decide", { triggerId, action: "accept", actor: "admin@example.com" });
+        const decided = await callObject<{ triggerId: string }>(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "decide", { triggerId, action: "accept", actor: "admin@example.com" });
         await eventually(() => queryInvocations(env.adminAPIBaseUrl(), `target_service_name = 'KgRefresh' AND target_service_key = '${decided.triggerId}'`), rows => rows.length > 0, { label: "base decision run delivered" });
         expect(await attachWorkflow<RefreshOutcome>(env.baseUrl(), "KgRefresh", decided.triggerId)).toMatchObject({ ok: true, detail: "Stardog import verified" });
-        await eventually(() => kgRepoStatus(env.baseUrl()), value => value === null, { label: "base hold released" });
+        await eventually(() => kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY), value => value === null, { label: "base hold released" });
         expect(await readBaseline(env)).toEqual({ parts: { issues: 37, projects: 5 }, triggerId: decided.triggerId, at: expect.any(Number) });
         expect(stardog.startImport.mock.calls).toEqual([[dir, ["kit.yaml", "ontology.ttl", "data/issues.nt"], frozenTarget]]);
         expect(stardog.countTriples.mock.calls.at(-1)).toEqual([frozenTarget]);

@@ -5,7 +5,7 @@ import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import { checkOpenRouterCosts } from "../openrouter-costs.js";
 import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
-import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel } from "../kg-refresh-source.js";
+import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel, pickKgRunProject } from "../kg-refresh-source.js";
 import { unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
 import { STAGE_NAMES } from "../agent-config.js";
@@ -332,16 +332,30 @@ export const getTenantHealth = tool(
       })),
     };
     const kgSourceRepo = kgRefreshRunRepo(readKgSourceRepo(process.env.KG_SOURCE_REPO));
-    const kgRefreshPreflight = kgSourceRepo
-      ? await runKgRefreshPreflight({
-          githubAppId: process.env.GITHUB_APP_ID ?? "",
-          githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
-          kgSourceRepo,
-          kgBaseMode: getBootKgRefreshSource()?.mode === "base",
-          dependencyTokenScope: Object.values(getMappings()).find(m => `${m.owner}/${m.repo}` === kgSourceRepo)?.dependencyTokenScope ?? undefined,
-          kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
-        })
-      : null;
+    const kgBaseMode = getBootKgRefreshSource()?.mode === "base";
+    // Base mode probes the project a refresh would pick; no project reports `null`, not a failure.
+    const basePicked = kgBaseMode ? pickKgRunProject(getMappings()) : null;
+    const kgRefreshPreflight = kgBaseMode
+      ? (basePicked
+        ? await runKgRefreshPreflight({
+            githubAppId: process.env.GITHUB_APP_ID ?? "",
+            githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
+            kgSourceRepo: `${basePicked.owner}/${basePicked.repo}`,
+            kgBaseMode: true,
+            dependencyTokenScope: getMappings()[basePicked.teamKey]?.dependencyTokenScope ?? undefined,
+            kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+          })
+        : null)
+      : kgSourceRepo
+        ? await runKgRefreshPreflight({
+            githubAppId: process.env.GITHUB_APP_ID ?? "",
+            githubAppPrivateKey: process.env.GITHUB_APP_PRIVATE_KEY ?? "",
+            kgSourceRepo,
+            kgBaseMode: false,
+            dependencyTokenScope: Object.values(getMappings()).find(m => `${m.owner}/${m.repo}` === kgSourceRepo)?.dependencyTokenScope ?? undefined,
+            kgBaseRepo: getOrchestratorSettings().kgBaseRepo,
+          })
+        : null;
     const setupChecks = summarizeSetupChecks(await ctx.objectClient(SetupChecks, SETUP_CHECKS_KEY).get());
     const result = {
       runnerMode: { mode, source },
@@ -479,10 +493,12 @@ export const getProjectBinding = tool(
     // per-project, so every result shares the same kg object regardless of which project
     // (or how many) matched.
     const kgSourceRepo = kgRefreshRunRepo(readKgSourceRepo(process.env.KG_SOURCE_REPO));
+    // A base-mode orchestrator has no KG repository of a customer, so `sourceRepo` is null there.
+    const kgBaseMode = getBootKgRefreshSource()?.mode === "base";
     const kg = {
       present: kgSourceRepo !== null,
       orchestratorUrl: process.env.RUNNER_CALLBACK_BASE_URL || null,
-      sourceRepo: kgSourceRepo,
+      sourceRepo: kgBaseMode ? null : kgSourceRepo,
       baseRepo: getOrchestratorSettings().kgBaseRepo,
       searchTool: "kg_hybrid_search" as const,
     };
@@ -1703,6 +1719,13 @@ export const triggerKgRefreshTool = tool(
     }
     const hasMapping = await ctx.run("mapping", () => toolDeps.mappingExists());
     if (!hasMapping) {
+      if (getBootKgRefreshSource()?.mode === "base") {
+        return answer(422, {
+          error: "kg-no-projects",
+          precondition: "kg-no-projects",
+          detail: "add a project; the knowledge graph reads its repositories",
+        });
+      }
       return answer(422, {
         error: "kg-mapping-not-found",
         precondition: "kg-mapping-not-found",
@@ -2992,7 +3015,7 @@ export const setKgBaseSettingsTool = tool(
       const base = { ...rows, kgNamespace: graph.namespace, kgGraphName: graph.graphName, kgStardogDb: graph.db };
       const source = resolveKgRefreshSource(process.env.KG_SOURCE_REPO, base);
       const bootSource = getBootKgRefreshSource() ?? { mode: "unavailable" as const, reason: "KG refresh source has not been initialized" };
-      const names = { kgCodeRepo: "kg_code_repo", kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
+      const names = { kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
       const missing = source.mode === "customer" ? [] : Object.entries(names).filter(([key]) => !base[key as keyof typeof names]?.trim()).map(([, name]) => name);
       return {
         saved: codeRepo !== undefined || graphLabel !== undefined,

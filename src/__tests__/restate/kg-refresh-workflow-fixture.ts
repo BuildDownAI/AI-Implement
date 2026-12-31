@@ -28,6 +28,7 @@ import {
   type KgDispatchResult,
   type KgRefreshReportBody,
 } from "../../restate/kg-refresh-workflow.js";
+import { KG_BASE_RUN_KEY } from "../../kg-refresh-source.js";
 import { testDir } from "../helpers/test-dir.js";
 import { callObject, callService, eventually, gate, startRetryEnabled, type Gate } from "./harness.js";
 
@@ -656,10 +657,10 @@ export function createKgRefreshFixture() {
 
   const frozenTarget = { db: "original-db", graphName: "original-graph" };
   const buildEnvelopeInputs: KgRefreshRunInput[] = [];
-  const buildEnvelopeFn: KgRefreshWorkflowDependencies["buildEnvelope"] = (run, issueIdentifier) => {
+  const buildEnvelopeFn: KgRefreshWorkflowDependencies["buildEnvelope"] = (run, issueIdentifier, record) => {
     buildEnvelopeInputs.push(run);
     return buildKgRefreshRunConfig({
-      kgSourceRepo: KG_SOURCE_REPO, issueIdentifier, dryRun: run.dryRun, kgSourceRef: run.kgSourceRef,
+      kgSourceRepo: record?.repo ?? KG_SOURCE_REPO, issueIdentifier, dryRun: run.dryRun, kgSourceRef: run.kgSourceRef,
       kgStardogDb: state.configuredTarget.db, kgGraphName: state.configuredTarget.graphName,
     });
   };
@@ -810,6 +811,17 @@ export function createKgRefreshFixture() {
     totalDeadlineMs: BOOTSTRAP_ONLY_TOTAL_DEADLINE_MS,
     get serve() { return state.serveDispatch ? { identityKey: "test-identity" } : undefined; },
   });
+  // Base mode addresses `KgRepo` by the fixed key, not a repository.
+  const baseWorkflow = createKgRefreshWorkflow({
+    ...workflowDeps,
+    kgSourceRepo: KG_BASE_RUN_KEY,
+    get serve() { return state.serveDispatch ? { identityKey: "test-identity" } : undefined; },
+    get stardog() { return state.stardogMissing ? undefined : stardog; },
+    get stardogReadyBudgetMs() { return state.stardogReadyBudgetMs; },
+    get stardogWaitBudgetMs() { return state.stardogWaitBudgetMs; },
+    bootstrapDeadlineMs: 30_000,
+    totalDeadlineMs: 60_000,
+  });
 
   const productionKgRepo = createKgRepo({ workflowName: "KgRefresh", get baseMode() { return state.baseMode; } });
   const kgRepo = restate.object({ name: "KgRepo", handlers: {
@@ -817,7 +829,8 @@ export function createKgRefreshFixture() {
     readBaseline: restate.handlers.object.shared(async (ctx: restate.ObjectSharedContext) => ctx.get("baseline")),
     seedBaseline: async (ctx: restate.ObjectContext, value: { parts: Record<string, number>; at: number; triggerId: string }) => { ctx.set("baseline", value); },
   } });
-  const readBaseline = (env: { baseUrl(): string }) => callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "readBaseline", {});
+  // Only base-mode tests read the baseline; they address the fixed base key.
+  const readBaseline = (env: { baseUrl(): string }) => callObject(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "readBaseline", {});
 
   const starter = restate.service({
     name: "KgRefreshStarter",
@@ -834,12 +847,12 @@ export function createKgRefreshFixture() {
     },
   });
 
-  async function triggerViaKgRepo(baseUrl: string, opts: Record<string, unknown> = {}): Promise<KgRepoTriggerResult> {
-    return callObject<KgRepoTriggerResult>(baseUrl, "KgRepo", KG_SOURCE_REPO, "trigger", opts);
+  async function triggerViaKgRepo(baseUrl: string, opts: Record<string, unknown> = {}, key = KG_SOURCE_REPO): Promise<KgRepoTriggerResult> {
+    return callObject<KgRepoTriggerResult>(baseUrl, "KgRepo", key, "trigger", opts);
   }
 
-  async function kgRepoStatus(baseUrl: string): Promise<{ triggerId: string; startedAt: number; invocationId?: string; held?: { snapshotPr: number; acceptBlocked: boolean; [k: string]: unknown } | null } | null> {
-    return callObject(baseUrl, "KgRepo", KG_SOURCE_REPO, "status", {});
+  async function kgRepoStatus(baseUrl: string, key = KG_SOURCE_REPO): Promise<{ triggerId: string; startedAt: number; invocationId?: string; held?: { snapshotPr: number; acceptBlocked: boolean; [k: string]: unknown } | null } | null> {
+    return callObject(baseUrl, "KgRepo", key, "status", {});
   }
 
   async function workflowDispatched(triggerId: string): Promise<void> {
@@ -862,7 +875,7 @@ export function createKgRefreshFixture() {
   const baseVariants = [["alwaysReplay"], ["disableRetries"]] as const;
   async function startBaseVariants() {
     return new Map(await Promise.all(baseVariants.map(async ([variant]) => [
-      variant, await startRetryEnabled([workflow, kgRepo, starter, flyMachineProfile, ghaRunProfile], { variant, storage: "memory" }),
+      variant, await startRetryEnabled([baseWorkflow, kgRepo, starter, flyMachineProfile, ghaRunProfile], { variant, storage: "memory" }),
     ] as const)));
   }
 

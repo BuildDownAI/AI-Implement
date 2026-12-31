@@ -24,7 +24,7 @@ Companion documents: [restate.md](restate.md) (engine, patterns), [restate-revie
 | Service | Kind | Key | File |
 |---|---|---|---|
 | `KgRefresh` | Workflow | trigger id (= the dispatch id, AII-938) | `src/restate/kg-refresh-workflow.ts` |
-| `KgRepo` | Virtual Object | KG source repo slug | `src/restate/kg-repo.ts` |
+| `KgRepo` | Virtual Object | run key: the customer KG source repo slug, or the fixed `kg-base` in base mode | `src/restate/kg-repo.ts` |
 | `FlyMachineProfile` | Virtual Object | pipeline phase (`kg-refresh`) | `src/restate/fly-machine-profile.ts` |
 | `PlanningRun` | Workflow | dispatch id | `src/restate/planning-run-workflow.ts` |
 | `ImplementationRun` | Workflow | dispatch id | `src/restate/implementation-run-workflow.ts` |

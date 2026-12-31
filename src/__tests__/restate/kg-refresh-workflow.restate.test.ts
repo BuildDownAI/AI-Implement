@@ -10,6 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { RefreshOutcome } from "../../kg-refresh.js";
 import { COMPLETION_MARKER } from "../../kg-sidecar.js";
 import { StardogConfigError } from "../../stardog-client.js";
+import { KG_BASE_RUN_KEY } from "../../kg-refresh-source.js";
 import { orchestratorTools } from "../../restate/tools.js";
 import {
   createKgRefreshWorkflow,
@@ -220,7 +221,7 @@ describe("KgRefresh durable workflow", () => {
     const env = baseEnvFor(label);
     for (const failure of ["post", "missing", "failed", "mismatch", "query"] as const) {
       const prior = { parts: { prior: 123 }, at: 456, triggerId: "prior-success" };
-      await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
+      await callObject(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "seedBaseline", prior);
       stardog.startImport.mockClear();
       stardog.startImport.mockImplementation(async () => {
         if (failure === "post") throw new Error("POST refused");
@@ -278,7 +279,7 @@ describe("KgRefresh durable workflow", () => {
   it.each(["exhausted", "token", "config", "client"] as const)("base readiness fails before upload: %s", async failure => {
     const env = baseEnvFor("alwaysReplay");
     const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
-    await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
+    await callObject(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "seedBaseline", prior);
     const triggerId = newTriggerId();
     packageFixture(triggerId);
     state.stardogReadyBudgetMs = failure === "exhausted" ? 0 : undefined;
@@ -303,7 +304,7 @@ describe("KgRefresh durable workflow", () => {
     // no elapsed-time assertion or sleep is needed. disableRetries cannot prove retries.
     const env = baseEnvFor("alwaysReplay");
     const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
-    await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
+    await callObject(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "seedBaseline", prior);
     const triggerId = newTriggerId();
     packageFixture(triggerId);
     state.stardogWaitBudgetMs = 0;
@@ -342,7 +343,7 @@ describe("KgRefresh durable workflow", () => {
   ] as const)("base %s ends at once when %s fails on configuration: %s", async (_step, method, failure) => {
     const env = baseEnvFor("alwaysReplay");
     const prior = { parts: { prior: 99 }, at: 123, triggerId: "prior-success" };
-    await callObject(env.baseUrl(), "KgRepo", KG_SOURCE_REPO, "seedBaseline", prior);
+    await callObject(env.baseUrl(), "KgRepo", KG_BASE_RUN_KEY, "seedBaseline", prior);
     const triggerId = newTriggerId();
     packageFixture(triggerId);
     const error = failure === "config" ? new StardogConfigError("Stardog import needs token mode")
@@ -408,6 +409,25 @@ describe("KgRefresh durable workflow", () => {
     const names = await journalEntryNames(env.adminAPIBaseUrl(), await runInvocationId(env, triggerId));
     expect(names).toContain("package-cleanup");
     expect(names).not.toContain("stardog-import");
+  });
+
+  it.each(baseVariants.map(([label]) => label))("base refresh starts through KgRepo keyed kg-base and reaches dispatch (%s)", async label => {
+    const env = baseEnvFor(label);
+    state.baseMode = true;
+    try {
+      const triggered = await triggerViaKgRepo(env.baseUrl(), {}, KG_BASE_RUN_KEY);
+      expect("triggerId" in triggered).toBe(true);
+      const triggerId = (triggered as { triggerId: string }).triggerId;
+      makeScenario(triggerId, { dispatchOutcome: "accepted", runId: state.runIdCounter++, executionMode: "fly-machines" });
+      await workflowDispatched(triggerId);
+      expect(dispatchedIds).toContain(triggerId);
+      // The lock and the dispatch row are addressed by the fixed base key.
+      expect(await kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY)).toMatchObject({ triggerId });
+      await callWorkflow(env.baseUrl(), "KgRefresh", triggerId, "report", { ok: false, guardVerdict: "refused", failureCode: "KG_SOURCE_FAILED" });
+      await eventually(() => kgRepoStatus(env.baseUrl(), KG_BASE_RUN_KEY), (marker) => marker === null, { label: "base lock released" });
+    } finally {
+      state.baseMode = false;
+    }
   });
 
   it.each(VARIANTS.map(([label]) => label))(

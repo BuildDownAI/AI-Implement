@@ -6,7 +6,7 @@
  * kg-refresh closures become Restate services. */
 import { createStardogClient } from "../stardog-client.js";
 import { TerminalError } from "@restatedev/restate-sdk";
-import type { KgRefreshSource } from "../kg-refresh-source.js";
+import { pickKgRunProject, type KgRefreshSource } from "../kg-refresh-source.js";
 import { ownedRunReportFingerprint } from "./owned-run-report-fingerprint.js";
 import { createHmac } from "node:crypto";
 import * as restateClients from "@restatedev/restate-sdk-clients";
@@ -366,7 +366,14 @@ export function createProductionKgRefreshServices(
 ): { services: RestateService[]; toolDeps: KgRefreshToolDeps } {
   const { config } = input;
   const runRepo = input.source?.runRepo ?? input.kgSourceRepo;
+  const baseMode = input.source?.mode === "base";
   const freeBytes = () => defaultFreeBytes(DATA_ROOT);
+  /** The slug of the project this refresh runs under, picked once inside the journaled `resolve` step. */
+  const baseRunProjectSlug = (): string => {
+    const picked = pickKgRunProject(getMappings());
+    if (!picked) throw new TerminalError("kg-no-projects");
+    return `${picked.owner}/${picked.repo}`;
+  };
 
   const rail: KgRailDeps = {
     sidecar: input.sidecar,
@@ -404,14 +411,17 @@ export function createProductionKgRefreshServices(
     dataRoot: DATA_ROOT,
     stardogPollMs: 30_000,
     kgSourceRepo: runRepo,
-    mintRunTokens: ({ dispatchId, ttlSeconds }) => {
+    mintRunTokens: ({ dispatchId, ttlSeconds }, record) => {
       if (!config.runnerTokenSecret) throw new Error("RUNNER_TOKEN_SECRET is not configured");
-      const mappingTeamKey = findKgMapping(runRepo)?.[0];
-      if (mappingTeamKey === undefined) throw new Error(`no project mapping found for kgSourceRepo=${runRepo}`);
+      // Base mode mints for the project the `resolve` step journaled, never a fresh pick.
+      const repository = baseMode ? record?.repo : runRepo;
+      if (!repository) throw new Error("base-mode kg-refresh has no run project");
+      const mappingTeamKey = findKgMapping(repository)?.[0];
+      if (mappingTeamKey === undefined) throw new Error(`no project mapping found for kgSourceRepo=${repository}`);
       // mintLaunchTokens clears the dispatch's unconsumed rows first, so a replay re-mints for the same dispatch id.
       const minted = mintLaunchTokens({
         issueId: "kg-refresh", mappingTeamKey, phase: "kg-refresh", dispatchId, ttlSeconds,
-        secret: config.runnerTokenSecret, repository: runRepo,
+        secret: config.runnerTokenSecret, repository,
       });
       return {
         runToken: minted.runToken,
@@ -420,24 +430,37 @@ export function createProductionKgRefreshServices(
       };
     },
     dispatch: createKgRefreshDispatch(input),
-    buildEnvelope: (run, issueIdentifier) => {
-      const kgSourcesYml = getOrchestratorSettings().kgSourcesYml;
+    buildEnvelope: (run, issueIdentifier, record) => {
+      const settings = getOrchestratorSettings();
+      const kgSourcesYml = settings.kgSourcesYml;
+      // Base mode builds the envelope for the project the `resolve` step journaled, never a fresh pick.
+      const repository = baseMode ? record?.repo : runRepo;
+      if (!repository) throw new Error("base-mode kg-refresh has no run project");
       return buildKgRefreshRunConfig({
         ...(kgSourcesYml ? { kgSourcesYml } : {}),
-        kgSourceRepo: runRepo,
+        kgSourceRepo: repository,
         issueIdentifier,
         runnerCallbackUrl: config.runnerCallbackBaseUrl ?? undefined,
-        dependencyTokenScope: findKgMapping(runRepo)?.[1]?.dependencyTokenScope ?? undefined,
-        ...(input.source?.mode === "base" ? { ...input.source, kgBaseMode: true as const, ...(run.baseline ? { baseline: run.baseline } : {}) } : {}),
+        dependencyTokenScope: findKgMapping(repository)?.[1]?.dependencyTokenScope ?? undefined,
+        ...(baseMode && input.source?.mode === "base"
+          ? {
+            ...input.source, kgBaseMode: true as const,
+            kgCodeRepo: repository,
+            // Read at envelope time so a label stored after boot applies to the next refresh.
+            kgGraphLabel: settings.kgGraphLabel?.trim() || input.source.kgGraphName,
+            ...(run.baseline ? { baseline: run.baseline } : {}),
+          }
+          : {}),
         dryRun: run.dryRun,
         kgSourceRef: run.kgSourceRef,
       });
     },
     // Idempotent on dispatch_id: a replay after a crash between the insert and the journal write reuses the row.
     resolveDispatchRecord: (dispatchId) => {
-      const executionMode = (input.resolveExecutionMode ?? (() => resolveKgExecutionMode(config, input.source?.mode === "base").mode))();
-      if (input.source?.mode === "base" && executionMode === "github-actions") throw new TerminalError("base-mode-needs-fly-or-local");
-      return { dispatchId, issueId: "kg-refresh", phase: "kg-refresh", repo: parseKgSourceRepo(runRepo).fullName, executionMode };
+      const executionMode = (input.resolveExecutionMode ?? (() => resolveKgExecutionMode(config, baseMode).mode))();
+      if (baseMode && executionMode === "github-actions") throw new TerminalError("base-mode-needs-fly-or-local");
+      const repo = baseMode ? baseRunProjectSlug() : parseKgSourceRepo(runRepo).fullName;
+      return { dispatchId, issueId: "kg-refresh", phase: "kg-refresh", repo, executionMode };
     },
     resolveFlyApp: () => config.flySessionsApp,
     recordDispatchRow: recordKgDispatchRow,
@@ -500,7 +523,7 @@ export function createProductionKgRefreshServices(
     kgSourceRepo: runRepo,
     isDeployHeld: input.isDeployHeld,
     callbackConfigured: () => Boolean(config.runnerCallbackBaseUrl && config.runnerTokenSecret),
-    mappingExists: () => findKgMapping(runRepo) !== undefined,
+    mappingExists: () => baseMode ? pickKgRunProject(getMappings()) !== null : findKgMapping(runRepo) !== undefined,
     freeBytes,
     runPreflight: input.runPreflight,
     persistPreflightFailure: (result) => {
@@ -521,7 +544,7 @@ export function createProductionKgRefreshServices(
   };
 
   return {
-    services: [createKgRepo({ workflowName: "KgRefresh", baseMode: input.source?.mode === "base" }), createFlyMachineProfile(buildFlyMachineProfileDeps()), createGhaRunProfile(), createKgRefreshWorkflow(deps), createPipelineSchedule({ pipelines: { "kg-refresh": createKgRefreshSchedulePipeline(runRepo) } }), createKgSidecarHealth({ probe: probeKgSidecarIfUnavailable })],
+    services: [createKgRepo({ workflowName: "KgRefresh", baseMode }), createFlyMachineProfile(buildFlyMachineProfileDeps()), createGhaRunProfile(), createKgRefreshWorkflow(deps), createPipelineSchedule({ pipelines: { "kg-refresh": createKgRefreshSchedulePipeline(runRepo) } }), createKgSidecarHealth({ probe: probeKgSidecarIfUnavailable })],
     toolDeps,
   };
 }
