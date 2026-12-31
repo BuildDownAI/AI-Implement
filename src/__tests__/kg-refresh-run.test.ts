@@ -7368,7 +7368,7 @@ describe("base-mode snapshot guard failures", () => {
     const git = vi.mocked(runGit);
     git.mockClear();
     try {
-      await expect(kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "unused", defaultBranch: "main", clonedRef: "not-a-repo" }, noopReporter)).rejects.toMatchObject({ code: verdict === "held" ? "KG_SNAPSHOT_HELD" : "KG_SNAPSHOT_MISSING", ...(verdict === "held" ? { prNumber: null, commitSha: null } : {}) });
+      await expect(kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "unused", defaultBranch: "main", clonedRef: "not-a-repo" }, noopReporter)).rejects.toMatchObject({ code: verdict === "held" ? "KG_SNAPSHOT_HELD" : "KG_SNAPSHOT_MISSING", ...(verdict === "held" ? { prNumber: null, commitSha: null, cause: "source-failed", acceptBlocked: true } : {}) });
       expect(git).not.toHaveBeenCalled();
       expect(api.calls).toEqual([]);
     } finally { git.mockClear(); }
@@ -7437,7 +7437,7 @@ describe("base snapshot baseline", () => {
     expect(sendStardogPackage).toHaveBeenCalledOnce();
   });
 
-  it.each([true, false])("holds a first load only for live runs (dryRun=%s)", async dryRun => {
+  it.each([true, false])("publishes a first load with no failed source or team (dryRun=%s)", async dryRun => {
     const dir = testDir("baseline-first-load");
     mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
     writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
@@ -7445,20 +7445,57 @@ describe("base snapshot baseline", () => {
     ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 1 });
     const send = vi.mocked(sendStardogPackage);
     send.mockClear();
-    const run = kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored", dryRun }, noopReporter);
-    if (dryRun) {
-      expect(await run).toMatchObject({ guardVerdict: "clean", partTable: [{ part: "issue.nt", prev: "missing", new: "1" }] });
-      expect(send).not.toHaveBeenCalled();
-    } else {
-      await expect(run).rejects.toMatchObject({ code: "KG_SNAPSHOT_HELD", cause: "no-baseline" });
-      expect(send).toHaveBeenCalledOnce();
-    }
+    const result = await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored", dryRun }, noopReporter);
+    expect(result).toMatchObject({ guardVerdict: "clean", partTable: [{ part: "issue.nt", prev: "missing", new: "1" }] });
+    expect(send).toHaveBeenCalledTimes(dryRun ? 0 : 1);
+  });
+
+  it("does not hold a first load whose tracker fetch reported no named team", async () => {
+    const dir = testDir("baseline-first-load-unfetched");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
+    const ctx = makeContext({ kgBaseMode: true });
+    ctx.setOutputs("kg-tracker-data", { fetched: false, issueCount: 0, failedTeams: [] });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    expect(await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter))
+      .toMatchObject({ guardVerdict: "clean", partTable: [{ part: "issue.nt", prev: "missing", new: "1" }] });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("holds a first load for a failed team and a failed source, naming both", async () => {
+    const dir = testDir("baseline-first-load-team-and-source");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
+    const ctx = makeContext({ kgBaseMode: true });
+    ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 1, failedTeams: ["AII"] });
+    ctx.setOutputs("kg-ingest", { sourceResults: [{ source: "docs", kind: "docs", status: "failed", reason: "fetch failed", counts: {} }] });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    const error = await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter).catch(error => error);
+    expect(error).toMatchObject({ code: "KG_SNAPSHOT_HELD", cause: "tracker-missing", acceptBlocked: true });
+    expect(error.message).toContain("AII");
+    expect(error.message).toContain("docs");
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not hold a dry-run first load with a failed team, and sends no package", async () => {
+    const dir = testDir("baseline-first-load-dry-team");
+    mkdirSync(join(dir, "snapshot/parts"), { recursive: true });
+    writeFileSync(join(dir, "snapshot/parts/issue.nt"), "triple\n");
+    const ctx = makeContext({ kgBaseMode: true });
+    ctx.setOutputs("kg-tracker-data", { fetched: true, issueCount: 1, failedTeams: ["AII"] });
+    const send = vi.mocked(sendStardogPackage);
+    send.mockClear();
+    const result = await kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored", dryRun: true }, noopReporter);
+    expect(result).toMatchObject({ guardVerdict: "warnings", warnings: [expect.stringContaining("AII")] });
+    expect(send).not.toHaveBeenCalled();
   });
 
   it.each([
-    { previous: undefined, count: 4, team: false, cause: "no-baseline", blocked: false },
-    { previous: undefined, count: 4, team: true, cause: "no-baseline", blocked: true },
-    { previous: undefined, count: 4, team: "skipped", cause: "no-baseline", blocked: true },
+    { previous: undefined, count: 4, team: false, cause: undefined, blocked: false },
+    { previous: undefined, count: 4, team: true, cause: "tracker-missing", blocked: true },
+    { previous: undefined, count: 4, team: "skipped", cause: "tracker-missing", blocked: true },
     { previous: 10, count: 4, team: false, cause: "shrink", blocked: false },
     { previous: 10, count: 9, team: false, cause: undefined, blocked: false },
     { previous: 10, count: 9, team: true, cause: "tracker-missing", blocked: true },
@@ -7474,7 +7511,7 @@ describe("base snapshot baseline", () => {
     git.mockClear();
     vi.mocked(sendStardogPackage).mockClear();
     const run = kgSnapshotPushStep.run(ctx, { workspaceDir: dir, githubToken: "", defaultBranch: "main", clonedRef: "ignored" }, noopReporter);
-    if (cause) await expect(run).rejects.toMatchObject({ code: "KG_SNAPSHOT_HELD", cause, acceptBlocked: blocked, partCounts: { "issue.nt": count, "new.nt": 1 } });
+    if (cause) await expect(run).rejects.toMatchObject({ code: "KG_SNAPSHOT_HELD", cause, acceptBlocked: blocked, partCounts: { "issue.nt": count, "new.nt": 1 }, ...(cause === "tracker-missing" && previous === undefined ? { message: expect.stringContaining("X") } : {}) });
     else expect(await run).toMatchObject({ guardVerdict: "clean", partCounts: { "issue.nt": count, "new.nt": 1 } });
     expect(sendStardogPackage).toHaveBeenCalledOnce();
     expect(git).not.toHaveBeenCalled();
