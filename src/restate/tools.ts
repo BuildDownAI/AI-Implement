@@ -5,7 +5,7 @@ import { OPENROUTER_COST_TOOL_TIMEOUT_MS } from "../openrouter-cost-limits.js";
 import { checkOpenRouterCosts } from "../openrouter-costs.js";
 import type { ModelCredentialDeps } from "../model-credentials.js";
 import { isDeepStrictEqual } from "node:util";
-import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgCodeRepo, validateKgGraphLabel, pickKgRunProject } from "../kg-refresh-source.js";
+import { kgRefreshRunRepo, getBootKgRefreshSource, resolveKgRefreshSource, validateKgGraphLabel, pickKgRunProject } from "../kg-refresh-source.js";
 import { unpark } from "../dispatch-breaker.js";
 import { resolveDefaultRunnerImage } from "../repo-image.js";
 import { STAGE_NAMES } from "../agent-config.js";
@@ -2996,17 +2996,15 @@ function kgGraphSourceError(error: string, message?: string): ToolResponse {
 
 export const setKgBaseSettingsTool = tool(
   {
-    description: "Store the base-mode KG code repository and graph label. Null or empty clears a value; omitted fields stay unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.",
-    input: z.object({ codeRepo: z.string().nullable().optional(), graphLabel: z.string().nullable().optional() }),
+    description: "Store the base-mode graph label. Null or empty clears it; an omitted field stays unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.",
+    input: z.object({ graphLabel: z.string().nullable().optional() }),
     role: "admin",
     operation: "write",
   },
   async (ctx, input): Promise<ToolResponse> => {
-    // Validate both fields before entering the write step: a bad label must not save a repo.
-    const codeRepo = input.args.codeRepo === undefined ? undefined : validateKgCodeRepo(input.args.codeRepo);
+    // Validate the label before entering the write step: a bad value must not be stored.
     const graphLabel = input.args.graphLabel === undefined ? undefined : validateKgGraphLabel(input.args.graphLabel);
     const result = await ctx.run("set-kg-base-settings", () => {
-      if (codeRepo !== undefined) setOrchestratorSetting("kgCodeRepo", codeRepo);
       if (graphLabel !== undefined) setOrchestratorSetting("kgGraphLabel", graphLabel);
       const rows = getOrchestratorSettings();
       const graph = getStardogValues();
@@ -3016,8 +3014,8 @@ export const setKgBaseSettingsTool = tool(
       const names = { kgNamespace: "kg_namespace", kgGraphName: "kg_graph_name", kgStardogDb: "kg_stardog_db" } as const;
       const missing = source.mode === "customer" ? [] : Object.entries(names).filter(([key]) => !base[key as keyof typeof names]?.trim()).map(([, name]) => name);
       return {
-        saved: codeRepo !== undefined || graphLabel !== undefined,
-        codeRepo: rows.kgCodeRepo, graphLabel: rows.kgGraphLabel, missing, bootSource,
+        saved: graphLabel !== undefined,
+        graphLabel: rows.kgGraphLabel, missing, bootSource,
         restartNeeded: source.mode !== "customer" && !isDeepStrictEqual(source, bootSource),
       };
     });

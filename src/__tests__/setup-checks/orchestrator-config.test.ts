@@ -297,7 +297,6 @@ describe("env.breaker-threshold", () => {
 
 describe("settings.seeded", () => {
   it.each([
-    ["KG_CODE_REPO", "kg_code_repo", "owner/name", "bad"],
     ["KG_GRAPH_LABEL", "kg_graph_label", "My graph", "bad\n"],
   ])("checks the %s seed and its admin page", async (variable, key, value, invalid) => {
     expect(await run("settings.seeded", { env: { [variable]: value }, readSetting: rows({ [key]: value }) })).toMatchObject([{ state: "pass" }]);

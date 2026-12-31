@@ -417,7 +417,7 @@ describe("KG page — Stardog values", () => {
     (doc.getElementById("kg-stardog-endpoint") as HTMLInputElement).value = "https://new.stardog.run/kg";
     (doc.getElementById("kg-stardog-console") as HTMLInputElement).value = "https://new.stardog.run";
     (doc.getElementById("kg-stardog-import-host") as HTMLInputElement).value = "https://new-import.stardog.run";
-    for (const [id, value] of [["kg-namespace", "https://new.example/"], ["kg-graph-name", "new-graph"], ["kg-code-repo", "Org/repo"], ["kg-graph-label", "New label"]]) {
+    for (const [id, value] of [["kg-namespace", "https://new.example/"], ["kg-graph-name", "new-graph"], ["kg-graph-label", "New label"]]) {
       (doc.getElementById(id) as HTMLInputElement).value = " " + value + " ";
     }
     (doc.getElementById("kg-stardog-token") as HTMLInputElement).value = token;
@@ -430,7 +430,6 @@ describe("KG page — Stardog values", () => {
     expect(JSON.parse(settingsPost!.init!.body!)).toEqual({
       kg_namespace: "https://new.example/",
       kg_graph_name: "new-graph",
-      kg_code_repo: "Org/repo",
       kg_graph_label: "New label",
       kg_stardog_db: "new-db",
       kg_stardog_run_endpoint: "https://new.stardog.run/kg",

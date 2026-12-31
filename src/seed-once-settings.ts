@@ -1,8 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parse } from "yaml";
 import { KG_DIR } from "./kg-sidecar.js";
-import { validateKgSourcesDocument, validateKgCodeRepo, validateKgGraphLabel } from "./kg-refresh-source.js";
+import { validateKgSourcesDocument, validateKgGraphLabel } from "./kg-refresh-source.js";
 
 /**
  * Settings an environment variable writes once, when no row exists. From then on the row is the
@@ -51,7 +50,6 @@ const validated = (validate: (raw: unknown) => string | null): SeedOnceSetting["
 
 /** In the order `main()` seeds them. */
 export const SEED_ONCE_SETTINGS: readonly SeedOnceSetting[] = [
-  { variable: "KG_CODE_REPO", key: "kg_code_repo", page: "/admin#kg-pipelines", seedValue: validated(validateKgCodeRepo) },
   { variable: "KG_GRAPH_LABEL", key: "kg_graph_label", page: "/admin#kg-pipelines", seedValue: validated(validateKgGraphLabel) },
   ...[
     ["KG_STARDOG_DB", "kg_stardog_db"],
@@ -116,16 +114,6 @@ export function seedSettingsFromEnv(env: Readonly<Record<string, string | undefi
     } else {
       console.warn(`[settings] ${setting.variable} is invalid (${seed.error}), so it was not seeded`);
     }
-  }
-  if (!db.prepare("SELECT 1 FROM settings WHERE key = ?").get("kg_code_repo")) {
-    let codeRepo: string | null = null;
-    try {
-      const sources = parse(readFileSync(join(kgDir, "sources.yml"), "utf8"));
-      codeRepo = validateKgCodeRepo(sources?.code_repo?.slug ?? null);
-    } catch {
-      // Optional image carry-over: absent, unreadable or invalid sources must not stop boot.
-    }
-    if (codeRepo) db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("kg_code_repo", codeRepo);
   }
   if (!db.prepare("SELECT 1 FROM settings WHERE key = ?").get("kg_sources_yml") &&
       !existsSync(join(kgDir, ".base-only")) && existsSync(join(kgDir, "sources.yml"))) {

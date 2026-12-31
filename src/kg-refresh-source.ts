@@ -7,7 +7,6 @@ export const KG_BASE_RUN_KEY = "kg-base";
 
 /** Base-mode inputs. Base code comes from the runner image; the run project is picked from the mappings. */
 export interface KgBaseSettings {
-  kgCodeRepo?: string | null;
   kgNamespace?: string | null;
   kgGraphName?: string | null;
   kgGraphLabel?: string | null;
@@ -65,15 +64,6 @@ export function kgRefreshRunRepo(customerRepo?: string | null): string | null {
 }
 
 /** Shared settings-page/MCP validation; errors retain the settings API field names. */
-export function validateKgCodeRepo(raw: unknown): string | null {
-  if (raw !== null && typeof raw !== "string") throw new Error("kg_code_repo must be a string or null");
-  const value = raw?.trim() ?? "";
-  if (value && !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}$/.test(value)) {
-    throw new Error("kg_code_repo must be an owner/name GitHub repository");
-  }
-  return value || null;
-}
-
 export function validateKgGraphLabel(raw: unknown): string | null {
   if (raw !== null && typeof raw !== "string") throw new Error("kg_graph_label must be a string or null");
   const value = raw ?? "";

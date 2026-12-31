@@ -882,7 +882,6 @@ describe("kg graph source settings (AII-2077)", () => {
     kg_stardog_run_platform: "https://app.stardog.run",
     kg_namespace: "https://kg.builddown.dev/",
     kg_graph_name: "builddown-kg",
-    kg_code_repo: "BuildDownAI/bd-knowledge-graph",
     kg_graph_label: "Builddown KG",
     stardogTokenSet: false,
   };
@@ -905,18 +904,20 @@ describe("kg graph source settings (AII-2077)", () => {
     return { win, el, calls };
   }
 
-  it("declares the card and its four fields with the specified placeholders", () => {
-    for (const id of ["kg-namespace", "kg-graph-name", "kg-code-repo", "kg-graph-label", "btn-kg-stardog-save"]) {
+  it("declares the card and its three fields with the specified placeholders", () => {
+    for (const id of ["kg-namespace", "kg-graph-name", "kg-graph-label", "btn-kg-stardog-save"]) {
       expect(kgPipelinesHtml).toContain(`id="${id}"`);
     }
     expect(kgPipelinesHtml).toContain('placeholder="https://kg.builddown.dev/"');
     expect(kgPipelinesHtml).toContain('placeholder="builddown-kg"');
-    expect(kgPipelinesHtml).toContain("The sidecar reads Namespace and Graph name when it starts. Select the graph source again, or restart the orchestrator, to apply a change to them. A change to KG code repo or Graph label needs no restart.");
+    expect(kgPipelinesHtml).toContain("The sidecar reads Namespace and Graph name when it starts. Select the graph source again, or restart the orchestrator, to apply a change to them. A change to Graph label needs no restart.");
+    expect(kgPipelinesHtml).not.toContain("KG code repo");
+    expect(kgPipelinesHtml).not.toContain("kg-code-repo");
     expect(kgPipelinesHtml).not.toContain("Graph details");
     const { el } = mount();
     expect(el("kg-graph-details-card")).toBeNull();
     const card = el("kg-graph-source-card");
-    for (const id of ["kg-namespace", "kg-graph-name", "kg-code-repo", "kg-graph-label"]) {
+    for (const id of ["kg-namespace", "kg-graph-name", "kg-graph-label"]) {
       expect(card.contains(el(id))).toBe(true);
     }
     const fields = Array.from(card.querySelectorAll(".field input")).map((input) => input.id);
@@ -927,23 +928,21 @@ describe("kg graph source settings (AII-2077)", () => {
     }
   });
 
-  it("loads the four fields from GET /api/settings", async () => {
+  it("loads the three fields from GET /api/settings", async () => {
     const { win, el, calls } = mount();
     await win.loadKgGraphSettings();
     expect(calls[0].url).toBe("/api/settings");
     expect(el("kg-namespace").value).toBe("https://kg.builddown.dev/");
     expect(el("kg-graph-name").value).toBe("builddown-kg");
-    expect(el("kg-code-repo").value).toBe("BuildDownAI/bd-knowledge-graph");
     expect(el("kg-graph-label").value).toBe("Builddown KG");
     expect(el("btn-kg-stardog-save").disabled).toBe(false);
   });
 
-  it("posts one body with all eight values and reloads", async () => {
+  it("posts one body with all seven values and reloads", async () => {
     const { win, el, calls } = mount();
     await win.loadKgGraphSettings();
     el("kg-namespace").value = "https://new.example/";
     el("kg-graph-name").value = "new-kg";
-    el("kg-code-repo").value = "Org/new-repo";
     el("kg-graph-label").value = "New label";
     await win.saveKgStardog();
     const save = calls.find((c) => c.url === "/api/settings" && c.body);
@@ -954,7 +953,6 @@ describe("kg graph source settings (AII-2077)", () => {
       kg_stardog_run_platform: "https://app.stardog.run",
       kg_namespace: "https://new.example/",
       kg_graph_name: "new-kg",
-      kg_code_repo: "Org/new-repo",
       kg_graph_label: "New label",
     });
     expect(el("kg-stardog-save-status").textContent).toBe("Saved.");

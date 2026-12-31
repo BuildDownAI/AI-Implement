@@ -2131,7 +2131,7 @@ describe("handleMcpRequest", () => {
   describe("tools/call — write tier (set_runner_mode, pause_project, add_project, trigger_workflow_sync, clear_dispatch_dedup)", () => {
     it("set_kg_base_settings: forwards admin arguments and the caller-scoped idempotency key", async () => {
       mockRole("admin");
-      const args = { codeRepo: "owner/kg", graphLabel: "Knowledge graph" };
+      const args = { graphLabel: "Knowledge graph" };
       vi.mocked(toolsClientMock.callTool).mockResolvedValueOnce({
         status: "ok",
         content: [{ type: "text", text: JSON.stringify({ saved: true, ...args, restartNeeded: true }) }],
@@ -2152,7 +2152,7 @@ describe("handleMcpRequest", () => {
       const parsed = JSON.parse(result.body);
       expect(parsed.result.isError).not.toBe(true);
       expect(JSON.parse(parsed.result.content[0].text)).toMatchObject({
-        saved: true, codeRepo: args.codeRepo, graphLabel: args.graphLabel, restartNeeded: true,
+        saved: true, graphLabel: args.graphLabel, restartNeeded: true,
       });
       expect(toolsClientMock.callTool).toHaveBeenCalledExactlyOnceWith(
         "set_kg_base_settings", args,

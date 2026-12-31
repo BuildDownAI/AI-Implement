@@ -3,15 +3,14 @@ import {
   KG_BASE_RUN_KEY, pickKgRunProject, validateKgSourcesDocument, resolveKgRefreshSource, type KgBaseSettings,
 } from "../kg-refresh-source.js";
 const base = { kgNamespace: "https://kg.example/", kgGraphName: "graph", kgStardogDb: "database" };
-const baseWithOptional = { ...base, kgCodeRepo: "acme/code", kgGraphLabel: "Graph" };
+const baseWithOptional = { ...base, kgGraphLabel: "Graph" };
 describe("refresh source", () => {
   it("uses the fixed base key when the three required values exist", () => {
     expect(resolveKgRefreshSource(null, baseWithOptional)).toEqual({ mode: "base", runRepo: KG_BASE_RUN_KEY, ...base });
   });
-  it("needs no code repo, and a stored one does not appear in the source", () => {
+  it("does not put the graph label in the source", () => {
     const resolved = resolveKgRefreshSource(null, base);
     expect(resolved).toEqual({ mode: "base", runRepo: KG_BASE_RUN_KEY, ...base });
-    expect(resolved).not.toHaveProperty("kgCodeRepo");
     expect(resolved).not.toHaveProperty("kgGraphLabel");
   });
   it("customer configuration takes precedence", () => {
