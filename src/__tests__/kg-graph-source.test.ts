@@ -366,6 +366,6 @@ it("resolves a base-mode refresh source from the defaults", async () => {
   kg.setStardogValues({ db: "bd-kg-7" });
   const { db, graphName, namespace } = kg.getStardogValues();
   expect(resolveKgRefreshSource(undefined, {
-    kgCodeRepo: "org/code", kgNamespace: namespace, kgGraphName: graphName, kgStardogDb: db,
+    kgNamespace: namespace, kgGraphName: graphName, kgStardogDb: db,
   })).toMatchObject({ mode: "base", kgGraphName: "bd-kg-7", kgNamespace: DEFAULT_NAMESPACE });
 });

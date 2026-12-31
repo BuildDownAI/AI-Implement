@@ -5027,9 +5027,15 @@ describe("set_kg_base_settings", () => {
   let api: typeof import("../restate/tools.js");
   let source: typeof import("../kg-refresh-source.js");
   let settings: typeof import("../orchestrator-settings.js");
-  const invoke = (args: { codeRepo?: string | null; graphLabel?: string | null }, role: "admin" | "user" = "admin") =>
+  const invoke = (args: { graphLabel?: string | null }, role: "admin" | "user" = "admin") =>
     api.setKgBaseSettingsTool(fakeContext("set_kg_base_settings"), { caller: { ...caller, role }, args });
   const read = async (args = {}) => JSON.parse((await invoke(args)).content[0].text);
+  // The SDK attaches its handler options with a private symbol; the same seam as invokeModelTool.
+  const options = (handler: Function) => (Object.getOwnPropertySymbols(handler)
+    .map(symbol => (handler as unknown as Record<symbol, unknown>)[symbol])
+    .find(value => typeof value === "object" && value !== null && "options" in value) as {
+      options: { description: string; input: { jsonSchema: { properties: { args: { properties: Record<string, unknown> } } } } };
+    }).options;
   beforeEach(async () => {
     const fixture = await testDb({ modules: {
       api: () => import("../restate/tools.js"), source: () => import("../kg-refresh-source.js"),
@@ -5041,27 +5047,33 @@ describe("set_kg_base_settings", () => {
     source.setBootKgRefreshSource(source.resolveKgRefreshSource(null, {}));
   });
   afterEach(() => vi.unstubAllEnvs());
-  it("reads without writes, preserves omitted values and clears supplied values", async () => {
-    const setter = vi.spyOn(settings, "setOrchestratorSetting");
-    expect(await read()).toMatchObject({ saved: false, codeRepo: null, graphLabel: null,
-      missing: ["kg_namespace", "kg_graph_name", "kg_stardog_db"], restartNeeded: false });
-    expect(setter).not.toHaveBeenCalled();
-    expect(await read({ codeRepo: " owner/name ", graphLabel: " Label " })).toMatchObject({ saved: true, codeRepo: "owner/name", graphLabel: "Label" });
-    expect(await read({ graphLabel: "x" })).toMatchObject({ codeRepo: "owner/name", graphLabel: "x" });
-    expect(settings.getOrchestratorSettings()).toMatchObject({ kgCodeRepo: "owner/name", kgGraphLabel: "x" });
-    expect(await read({ codeRepo: null, graphLabel: "" })).toMatchObject({ codeRepo: null, graphLabel: null });
+  it("declares the issue's description and a graphLabel-only input", () => {
+    const opts = options(api.setKgBaseSettingsTool);
+    expect(opts.description).toBe("Store the base-mode graph label. Null or empty clears it; an omitted field stays unchanged. Reports missing settings and whether an orchestrator restart is needed; does not restart.");
+    expect(Object.keys(opts.input.jsonSchema.properties.args.properties)).toEqual(["graphLabel"]);
   });
-  it.each([{ codeRepo: "bad", graphLabel: "valid" }, ...["x".repeat(201), "\ntext", "text\x7f"].map(graphLabel => ({ codeRepo: "owner/name", graphLabel }))])("rejects all fields before writing: %j", async args => {
-    const result = await invoke(args);
+  it("reads without writes, preserves an omitted value and clears a supplied value", async () => {
+    const setter = vi.spyOn(settings, "setOrchestratorSetting");
+    expect(await read()).toMatchObject({ saved: false, graphLabel: null,
+      missing: ["kg_namespace", "kg_graph_name", "kg_stardog_db"], restartNeeded: false });
+    expect(await read()).not.toHaveProperty("codeRepo");
+    expect(setter).not.toHaveBeenCalled();
+    expect(await read({ graphLabel: " Label " })).toMatchObject({ saved: true, graphLabel: "Label" });
+    expect(await read({})).toMatchObject({ saved: false, graphLabel: "Label" });
+    expect(settings.getOrchestratorSettings()).toMatchObject({ kgGraphLabel: "Label" });
+    expect(await read({ graphLabel: "" })).toMatchObject({ graphLabel: null });
+  });
+  it.each(["x".repeat(201), "\ntext", "text\x7f"])("rejects a bad label before writing: %j", async graphLabel => {
+    const result = await invoke({ graphLabel });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain(args.codeRepo === "bad" ? "kg_code_repo" : "kg_graph_label");
-    expect(await read()).toMatchObject({ codeRepo: null, graphLabel: null });
+    expect(result.content[0].text).toContain("kg_graph_label");
+    expect(await read()).toMatchObject({ graphLabel: null });
   });
   it("reports complete sources, unchanged boot identity and customer mode", async () => {
     const graph = await import("../kg-graph-source.js");
     graph.setStardogValues({ namespace: "https://example.org/", graphName: "graph", db: "db" });
     const boot = source.getBootKgRefreshSource();
-    expect(await read({ codeRepo: "owner/name", graphLabel: "x".repeat(200) })).toMatchObject({ missing: [], restartNeeded: true, bootSource: boot });
+    expect(await read({ graphLabel: "x".repeat(200) })).toMatchObject({ missing: [], restartNeeded: true, bootSource: boot });
     expect(source.getBootKgRefreshSource()).toEqual(boot);
     source.setBootKgRefreshSource(source.resolveKgRefreshSource(null, { ...settings.getOrchestratorSettings(), kgNamespace: "https://example.org/", kgGraphName: "graph", kgStardogDb: "db" }));
     expect(await read()).toMatchObject({ restartNeeded: false });
@@ -5073,24 +5085,24 @@ describe("set_kg_base_settings", () => {
     expect(await read()).toMatchObject({ restartNeeded: true });
     graphRow.setStardogValues({ namespace: "https://example.org/" });
     vi.stubEnv("KG_SOURCE_REPO", "customer/repo");
-    expect(await read({ codeRepo: null })).toMatchObject({ missing: [], restartNeeded: false });
+    expect(await read()).toMatchObject({ missing: [], restartNeeded: false });
   });
   it("refuses a user", async () => {
-    expect((await invoke({ codeRepo: "owner/name" }, "user")).isError).toBe(true);
-    expect((await read()).codeRepo).toBeNull();
+    expect((await invoke({ graphLabel: "Base graph" }, "user")).isError).toBe(true);
+    expect((await read()).graphLabel).toBeNull();
   });
-  it("changes only the two base rows and leaves the running source unchanged", async () => {
+  it("changes only the base row and leaves the running source unchanged", async () => {
     const graph = await import("../kg-graph-source.js");
     graph.setStardogValues({ namespace: "https://example.org/", graphName: "graph", db: "db" });
     const before = graph.getStardogValues();
     const boot = source.getBootKgRefreshSource();
     const setter = vi.spyOn(settings, "setOrchestratorSetting");
 
-    expect(await read({ codeRepo: "owner/base", graphLabel: "Base graph" })).toMatchObject({
+    expect(await read({ graphLabel: "Base graph" })).toMatchObject({
       saved: true, missing: [], restartNeeded: true,
     });
 
-    expect(setter.mock.calls).toEqual([["kgCodeRepo", "owner/base"], ["kgGraphLabel", "Base graph"]]);
+    expect(setter.mock.calls).toEqual([["kgGraphLabel", "Base graph"]]);
     expect(graph.getStardogValues()).toEqual(before);
     expect(source.getBootKgRefreshSource()).toEqual(boot);
   });

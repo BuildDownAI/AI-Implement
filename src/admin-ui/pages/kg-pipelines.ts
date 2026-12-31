@@ -130,10 +130,6 @@ export const kgPipelinesHtml = `
           <div class="kpi-trend text-secondary" id="kg-last-sources" hidden></div>
         </div>
         <div class="field">
-          <label for="kg-code-repo">KG code repo</label>
-          <input class="input" id="kg-code-repo" placeholder="owner/name">
-        </div>
-        <div class="field">
           <label for="kg-graph-label">Graph label</label>
           <input class="input" id="kg-graph-label" maxlength="200">
         </div>
@@ -150,7 +146,7 @@ export const kgPipelinesHtml = `
           <span class="kpi-trend text-secondary" id="kg-stardog-save-status"></span>
         </div>
         <div id="kg-stardog-error" class="error" hidden></div>
-        <div class="kpi-trend text-secondary">The sidecar reads Namespace and Graph name when it starts. Select the graph source again, or restart the orchestrator, to apply a change to them. A change to KG code repo or Graph label needs no restart.</div>
+        <div class="kpi-trend text-secondary">The sidecar reads Namespace and Graph name when it starts. Select the graph source again, or restart the orchestrator, to apply a change to them. A change to Graph label needs no restart.</div>
       </div>
     </div>
 
@@ -550,7 +546,6 @@ export const kgPipelinesScript = `
       importHost: document.getElementById('kg-stardog-import-host').value,
       namespace: document.getElementById('kg-namespace').value,
       graphName: document.getElementById('kg-graph-name').value,
-      codeRepo: document.getElementById('kg-code-repo').value,
       graphLabel: document.getElementById('kg-graph-label').value,
     };
   }
@@ -561,7 +556,7 @@ export const kgPipelinesScript = `
     return now.db !== kgStardogSaved.db || now.endpoint !== kgStardogSaved.endpoint
       || now.console !== kgStardogSaved.console || now.importHost !== kgStardogSaved.importHost
       || now.namespace !== kgStardogSaved.namespace || now.graphName !== kgStardogSaved.graphName
-      || now.codeRepo !== kgStardogSaved.codeRepo || now.graphLabel !== kgStardogSaved.graphLabel;
+      || now.graphLabel !== kgStardogSaved.graphLabel;
   }
 
   function kgPaintStardogSave() {
@@ -622,7 +617,6 @@ export const kgPipelinesScript = `
         importHost.value = data.kg_stardog_run_platform || 'https://app.stardog.run';
         document.getElementById('kg-namespace').value = data.kg_namespace || '';
         document.getElementById('kg-graph-name').value = data.kg_graph_name || '';
-        document.getElementById('kg-code-repo').value = data.kg_code_repo || '';
         document.getElementById('kg-graph-label').value = data.kg_graph_label || '';
         kgStardogSaved = kgStardogInputs();
       }
@@ -742,7 +736,6 @@ export const kgPipelinesScript = `
         kg_stardog_run_platform: document.getElementById('kg-stardog-import-host').value.trim(),
         kg_namespace: document.getElementById('kg-namespace').value.trim(),
         kg_graph_name: document.getElementById('kg-graph-name').value.trim(),
-        kg_code_repo: document.getElementById('kg-code-repo').value.trim(),
         kg_graph_label: document.getElementById('kg-graph-label').value.trim(),
       };
       const res = await window.api('/api/settings', { method: 'POST', body: JSON.stringify(values) });

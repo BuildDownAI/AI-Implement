@@ -2780,17 +2780,17 @@ describe("admin settings", () => {
       const res = await request("/api/settings", "POST", "secret", {
         kg_namespace: "https://kg.builddown.dev/",
         kg_graph_name: "builddown-kg",
-        kg_code_repo: "BuildDownAI/bd-knowledge-graph",
         kg_graph_label: "Builddown KG",
       } as never, token);
       expect(res.statusCode).toBe(200);
+      expect(JSON.parse(res.body as string)).not.toHaveProperty("kg_code_repo");
       const settings = await getSettings(token);
       expect(settings).toMatchObject({
         kg_namespace: "https://kg.builddown.dev/",
         kg_graph_name: "builddown-kg",
-        kg_code_repo: "BuildDownAI/bd-knowledge-graph",
         kg_graph_label: "Builddown KG",
       });
+      expect(settings).not.toHaveProperty("kg_code_repo");
     });
 
     it("POST /api/settings clears an empty graph detail row and preserves an omitted one", async () => {
@@ -2798,7 +2798,6 @@ describe("admin settings", () => {
       await request("/api/settings", "POST", "secret", {
         kg_namespace: "https://kg.builddown.dev/",
         kg_graph_name: "builddown-kg",
-        kg_code_repo: "BuildDownAI/bd-knowledge-graph",
         kg_graph_label: "Builddown KG",
       } as never, token);
       const res = await request("/api/settings", "POST", "secret", {
@@ -2810,7 +2809,6 @@ describe("admin settings", () => {
       expect(settings).toMatchObject({
         kg_namespace: "",
         kg_graph_name: "builddown-kg",
-        kg_code_repo: "BuildDownAI/bd-knowledge-graph",
         kg_graph_label: "Renamed",
       });
     });
@@ -2841,9 +2839,6 @@ describe("admin settings", () => {
       ["kg_namespace", "javascript:alert(1)"],
       ["kg_graph_name", "bad/name"],
       ["kg_graph_name", "bad name"],
-      ["kg_code_repo", "no-slash"],
-      ["kg_code_repo", "owner/name/extra"],
-      ["kg_code_repo", "-owner/name"],
       ["kg_graph_label", "bad\nlabel"],
       ["kg_graph_label", "Label\n"],
       ["kg_graph_label", "\nLabel"],
@@ -2856,7 +2851,6 @@ describe("admin settings", () => {
         kg_stardog_db: "builddown-kg",
         kg_namespace: "https://kg.builddown.dev/",
         kg_graph_name: "builddown-kg",
-        kg_code_repo: "BuildDownAI/bd-knowledge-graph",
         kg_graph_label: "Builddown KG",
       } as never, token);
       const res = await request("/api/settings", "POST", "secret", {
@@ -2869,7 +2863,6 @@ describe("admin settings", () => {
         kg_stardog_db: "builddown-kg",
         kg_namespace: "https://kg.builddown.dev/",
         kg_graph_name: "builddown-kg",
-        kg_code_repo: "BuildDownAI/bd-knowledge-graph",
         kg_graph_label: "Builddown KG",
       });
     });
