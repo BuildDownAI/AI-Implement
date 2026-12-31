@@ -7,7 +7,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"running\": false,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": null,\n  \"lastRefresh\": null,\n  \"stage\": \"idle\",\n  \"currentRun\": null,\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"local-docker\",\n    \"source\": \"runner-mode\",\n    \"setting\": \"github-actions\"\n  },\n  \"restate\": null\n}"
+        "text": "{\n  \"running\": false,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": null,\n  \"lastRefresh\": null,\n  \"stage\": \"idle\",\n  \"currentRun\": null,\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"local-docker\",\n    \"source\": \"runner-mode\",\n    \"setting\": \"github-actions\"\n  },\n  \"flyMachine\": {\n    \"cpuKind\": \"performance\",\n    \"cpus\": 2,\n    \"memoryMb\": 8192,\n    \"idleTimeoutMs\": 604800000,\n    \"source\": \"default\"\n  },\n  \"restate\": null\n}"
       }
     ],
     "structuredContent": {
@@ -30,6 +30,13 @@
         "effective": "local-docker",
         "source": "runner-mode",
         "setting": "github-actions"
+      },
+      "flyMachine": {
+        "cpuKind": "performance",
+        "cpus": 2,
+        "memoryMb": 8192,
+        "idleTimeoutMs": 604800000,
+        "source": "default"
       },
       "restate": null
     }

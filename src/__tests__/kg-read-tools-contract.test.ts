@@ -26,6 +26,8 @@ import {
 } from "../kg-read-answers.js";
 import { KgSearchAnswer } from "../kg-search-answer.js";
 import { KG_BASE_RUN_KEY } from "../kg-refresh-source.js";
+import { FLY_MACHINE_PROFILE_DEFAULTS } from "../restate/fly-machine-profile.js";
+import { GHA_RUN_PROFILE_DEFAULTS } from "../restate/gha-run-profile.js";
 import { testDb } from "./helpers/test-db.js";
 import { kgSearchSidecarFixture } from "./helpers/fixtures/kg-search.js";
 import { checkExchange, recordExchange, type Exchange, type RecordOptions } from "./contract-recorder.js";
@@ -67,9 +69,16 @@ function objectClient(world: World, expectKgRepoKey?: string): RecordOptions["ob
       case "KgRepo":
         if (expectKgRepoKey !== undefined) expect(key).toBe(expectKgRepoKey);
         return { status: async () => world.inFlight };
-      case "FlyMachineProfile":
-      case "GhaRunProfile":
-        return { get: async () => null };
+      // The real objects answer a default view for `kg-refresh` (never null), so the recordings
+      // carry the same `flyMachine` / `runProfile` a production orchestrator sends.
+      case "FlyMachineProfile": {
+        const fallback = FLY_MACHINE_PROFILE_DEFAULTS[key];
+        return { get: async () => (fallback ? { config: { ...fallback }, source: "default" } : null) };
+      }
+      case "GhaRunProfile": {
+        const fallback = GHA_RUN_PROFILE_DEFAULTS[key];
+        return { get: async () => (fallback ? { config: { ...fallback }, source: "default" } : null) };
+      }
       case "PipelineSchedule":
         return { get: async () => world.schedule };
       default:
@@ -194,6 +203,8 @@ describe("recorded get_kg_status exchanges", () => {
     const answer = expectStructuredMatchesText(recorded);
     expect(answer.stage).toBe("serving");
     expect(answer.servedStamp).toBe("stamp-after");
+    expect(answer.flyMachine).toEqual({ ...FLY_MACHINE_PROFILE_DEFAULTS["kg-refresh"], source: "default" });
+    expect(answer.runProfile).toEqual({ backend: "github-actions", config: GHA_RUN_PROFILE_DEFAULTS["kg-refresh"], source: "default" });
     expectAnswer(recorded, GetKgStatusAnswerSchema);
     checkExchange("get_kg_status", "serving", recorded);
   });
@@ -217,6 +228,8 @@ describe("recorded get_kg_status exchanges", () => {
     );
     const answer = expectStructuredMatchesText(recorded);
     expect(answer.stage).toBe("awaiting-decision");
+    expect(answer.flyMachine).toEqual({ ...FLY_MACHINE_PROFILE_DEFAULTS["kg-refresh"], source: "default" });
+    expect(answer.runProfile).toEqual({ backend: "github-actions", config: GHA_RUN_PROFILE_DEFAULTS["kg-refresh"], source: "default" });
     expect(answer.currentRun).toMatchObject({
       triggerId: "trigger-fixed",
       step: "decision",
@@ -242,6 +255,10 @@ describe("recorded get_kg_status exchanges", () => {
     expect(answer.lastRefresh).toBeNull();
     expect(answer.servedStamp).toBeNull();
     expect(answer.executionMode).toEqual({ effective: "local-docker", source: "runner-mode", setting: "github-actions" });
+    // Local Docker has no run profile, but the Fly machine profile is still the one the next
+    // Fly run would use, so a real orchestrator always sends `flyMachine`.
+    expect(answer.flyMachine).toEqual({ ...FLY_MACHINE_PROFILE_DEFAULTS["kg-refresh"], source: "default" });
+    expect(answer.runProfile).toBeUndefined();
     expectAnswer(recorded, GetKgStatusAnswerSchema);
     checkExchange("get_kg_status", "no-refresh", recorded);
   });

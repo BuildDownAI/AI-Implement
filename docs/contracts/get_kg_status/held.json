@@ -7,7 +7,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"running\": true,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": \"stamp-served\",\n  \"lastRefresh\": null,\n  \"stage\": \"awaiting-decision\",\n  \"currentRun\": {\n    \"triggerId\": \"trigger-fixed\",\n    \"step\": \"decision\",\n    \"decisions\": [\n      \"accept\",\n      \"cancel\"\n    ],\n    \"held\": {\n      \"snapshotPr\": 42,\n      \"partTable\": [\n        {\n          \"part\": \"issues\",\n          \"prev\": \"100\",\n          \"new\": \"90\"\n        }\n      ],\n      \"cause\": \"shrink\",\n      \"failedTeams\": [],\n      \"acceptBlocked\": false,\n      \"lostTeams\": [],\n      \"sources\": [],\n      \"decideBy\": 1700003600000,\n      \"snapshotPrUrl\": \"https://github.com/acme/kg/pull/42\"\n    }\n  },\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"github-actions\",\n    \"source\": \"default\",\n    \"setting\": \"github-actions\"\n  },\n  \"restate\": {\n    \"service\": \"KgRefresh\",\n    \"key\": \"trigger-fixed\"\n  }\n}"
+        "text": "{\n  \"running\": true,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": \"stamp-served\",\n  \"lastRefresh\": null,\n  \"stage\": \"awaiting-decision\",\n  \"currentRun\": {\n    \"triggerId\": \"trigger-fixed\",\n    \"step\": \"decision\",\n    \"decisions\": [\n      \"accept\",\n      \"cancel\"\n    ],\n    \"held\": {\n      \"snapshotPr\": 42,\n      \"partTable\": [\n        {\n          \"part\": \"issues\",\n          \"prev\": \"100\",\n          \"new\": \"90\"\n        }\n      ],\n      \"cause\": \"shrink\",\n      \"failedTeams\": [],\n      \"acceptBlocked\": false,\n      \"lostTeams\": [],\n      \"sources\": [],\n      \"decideBy\": 1700003600000,\n      \"snapshotPrUrl\": \"https://github.com/acme/kg/pull/42\"\n    }\n  },\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"github-actions\",\n    \"source\": \"default\",\n    \"setting\": \"github-actions\"\n  },\n  \"runProfile\": {\n    \"backend\": \"github-actions\",\n    \"config\": {\n      \"jobTimeoutMinutes\": 240\n    },\n    \"source\": \"default\"\n  },\n  \"flyMachine\": {\n    \"cpuKind\": \"performance\",\n    \"cpus\": 2,\n    \"memoryMb\": 8192,\n    \"idleTimeoutMs\": 604800000,\n    \"source\": \"default\"\n  },\n  \"restate\": {\n    \"service\": \"KgRefresh\",\n    \"key\": \"trigger-fixed\"\n  }\n}"
       }
     ],
     "structuredContent": {
@@ -54,6 +54,20 @@
         "effective": "github-actions",
         "source": "default",
         "setting": "github-actions"
+      },
+      "runProfile": {
+        "backend": "github-actions",
+        "config": {
+          "jobTimeoutMinutes": 240
+        },
+        "source": "default"
+      },
+      "flyMachine": {
+        "cpuKind": "performance",
+        "cpus": 2,
+        "memoryMb": 8192,
+        "idleTimeoutMs": 604800000,
+        "source": "default"
       },
       "restate": {
         "service": "KgRefresh",

@@ -7,7 +7,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"running\": false,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": \"stamp-after\",\n  \"lastRefresh\": {\n    \"ok\": true,\n    \"at\": 1700000000000,\n    \"detail\": \"refresh served\",\n    \"stampBefore\": \"stamp-before\",\n    \"stampAfter\": \"stamp-after\"\n  },\n  \"stage\": \"serving\",\n  \"currentRun\": null,\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"github-actions\",\n    \"source\": \"default\",\n    \"setting\": \"github-actions\"\n  },\n  \"restate\": null\n}"
+        "text": "{\n  \"running\": false,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": \"stamp-after\",\n  \"lastRefresh\": {\n    \"ok\": true,\n    \"at\": 1700000000000,\n    \"detail\": \"refresh served\",\n    \"stampBefore\": \"stamp-before\",\n    \"stampAfter\": \"stamp-after\"\n  },\n  \"stage\": \"serving\",\n  \"currentRun\": null,\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"github-actions\",\n    \"source\": \"default\",\n    \"setting\": \"github-actions\"\n  },\n  \"runProfile\": {\n    \"backend\": \"github-actions\",\n    \"config\": {\n      \"jobTimeoutMinutes\": 240\n    },\n    \"source\": \"default\"\n  },\n  \"flyMachine\": {\n    \"cpuKind\": \"performance\",\n    \"cpus\": 2,\n    \"memoryMb\": 8192,\n    \"idleTimeoutMs\": 604800000,\n    \"source\": \"default\"\n  },\n  \"restate\": null\n}"
       }
     ],
     "structuredContent": {
@@ -36,6 +36,20 @@
         "effective": "github-actions",
         "source": "default",
         "setting": "github-actions"
+      },
+      "runProfile": {
+        "backend": "github-actions",
+        "config": {
+          "jobTimeoutMinutes": 240
+        },
+        "source": "default"
+      },
+      "flyMachine": {
+        "cpuKind": "performance",
+        "cpus": 2,
+        "memoryMb": 8192,
+        "idleTimeoutMs": 604800000,
+        "source": "default"
       },
       "restate": null
     }
