@@ -2091,7 +2091,7 @@ export const setPipelineScheduleTool = tool(
 );
 
 export const GET_PIPELINE_SCHEDULE_DESCRIPTION =
-  "Returns a pipeline's schedule as { pipeline, schedule, nextOccurrence }. schedule is null when none was set, which means off; nextOccurrence is the next fire time (ISO), or null when the schedule is off. When no KG source repo is configured the answer carries available: false and a null schedule.";
+  "Returns a pipeline's schedule as { pipeline, schedule, nextOccurrence }. schedule is null when none was set and the pipeline has no default; nextOccurrence is the next fire time (ISO), or null when the schedule is off. When no KG source repo is configured the answer carries available: false and a null schedule.";
 
 export const getPipelineScheduleTool = tool(
   {

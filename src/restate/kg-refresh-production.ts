@@ -544,7 +544,7 @@ export function createProductionKgRefreshServices(
   };
 
   return {
-    services: [createKgRepo({ workflowName: "KgRefresh", baseMode }), createFlyMachineProfile(buildFlyMachineProfileDeps()), createGhaRunProfile(), createKgRefreshWorkflow(deps), createPipelineSchedule({ pipelines: { "kg-refresh": createKgRefreshSchedulePipeline(runRepo) } }), createKgSidecarHealth({ probe: probeKgSidecarIfUnavailable })],
+    services: [createKgRepo({ workflowName: "KgRefresh", baseMode }), createFlyMachineProfile(buildFlyMachineProfileDeps()), createGhaRunProfile(), createKgRefreshWorkflow(deps), createPipelineSchedule({ pipelines: { "kg-refresh": createKgRefreshSchedulePipeline(runRepo, baseMode ? { time: "23:30", zone: "America/Denver" } : undefined) } }), createKgSidecarHealth({ probe: probeKgSidecarIfUnavailable })],
     toolDeps,
   };
 }
