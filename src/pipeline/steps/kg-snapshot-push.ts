@@ -628,7 +628,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
     /** Set by guard 0b on a soft-only shrink in a real run: push and open the PR, then throw KgSnapshotHeldError. */
     let held = false;
     let heldDetail = "";
-    let heldCause: "shrink" | "tracker-missing" | "source-failed" | "no-baseline" = "shrink";
+    let heldCause: "shrink" | "tracker-missing" | "source-failed" = "shrink";
     /** Teams whose tracker fetch failed; set with heldCause "tracker-missing". */
     let failedTeams: string[] = [];
     /** True when fetched=false and the cloned snapshot has a tracker part: tracker parts may be missing or smaller. */
@@ -701,10 +701,13 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
       lostTeams = affectedTeams.map(team => ({ team, servedIssues: -1 }));
       failedTeams = affectedTeams;
       if (!baseline) {
-        if (!dryRun) {
+        // A first load into a new Stardog database has nothing to compare with, so it publishes
+        // unless a tracker team could not be read: a graph that lacks a team's issues must not
+        // go live. This branch sets `held` itself, since the guard below needs a baseline.
+        if (!dryRun && affectedTeams.length > 0) {
           held = true;
-          heldCause = "no-baseline";
-          heldDetail = "first load into Stardog: no earlier load to compare with";
+          heldCause = "tracker-missing";
+          heldDetail = `first load into Stardog: tracker data is missing for team(s): ${affectedTeams.join(", ")}`;
         }
         for (const [part, count] of Object.entries(partCounts)) partRows.push({ part, prev: "missing", next: String(count), delta: "—" });
       } else if ((!trackerFetched || affectedTeams.length > 0) && Object.keys(baseline.parts).some(part => TRACKER_NT_FILES.has(part))) {
@@ -983,7 +986,7 @@ export const kgSnapshotPushStep: StepModule<KgSnapshotPushInputs, KgSnapshotPush
         ? acceptBlocked
           ? "held — accepting would drop served issues of: " + lostTeams.map((t) => `${t.team} (${t.servedIssues < 0 ? "unknown" : t.servedIssues})`).join(", ")
           : "held — tracker data is missing and the run waits for an operator decision"
-        : heldCause === "no-baseline" ? "held — no earlier Stardog load to compare with" : "held — a shrink waits for an operator decision"
+        : "held — a shrink waits for an operator decision"
       : warnings.length > 0
         ? dryRun
           ? "warnings (dry-run — no push)"
