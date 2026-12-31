@@ -1,0 +1,19 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"db\":\"kg-contract-db\",\"graphs\":[],\"totalTriples\":0}"
+      }
+    ],
+    "structuredContent": {
+      "db": "kg-contract-db",
+      "graphs": [],
+      "totalTriples": 0
+    }
+  }
+}

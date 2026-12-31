@@ -1,0 +1,28 @@
+{
+  "request": {
+    "args": {
+      "pipeline": "kg-refresh"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"pipeline\": \"kg-refresh\",\n  \"schedule\": {\n    \"enabled\": true,\n    \"time\": \"23:30\",\n    \"zone\": \"America/Denver\",\n    \"lastFiredOccurrence\": null,\n    \"lastStartedRunId\": null,\n    \"lastResult\": null\n  },\n  \"nextOccurrence\": \"2030-01-02T06:30:00.000Z\"\n}"
+      }
+    ],
+    "structuredContent": {
+      "pipeline": "kg-refresh",
+      "schedule": {
+        "enabled": true,
+        "time": "23:30",
+        "zone": "America/Denver",
+        "lastFiredOccurrence": null,
+        "lastStartedRunId": null,
+        "lastResult": null
+      },
+      "nextOccurrence": "2030-01-02T06:30:00.000Z"
+    }
+  }
+}

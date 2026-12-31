@@ -1,0 +1,37 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"running\": false,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": null,\n  \"lastRefresh\": null,\n  \"stage\": \"idle\",\n  \"currentRun\": null,\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"github-actions\",\n    \"source\": \"default\",\n    \"setting\": \"github-actions\"\n  },\n  \"restate\": null\n}"
+      }
+    ],
+    "structuredContent": {
+      "running": false,
+      "deployHeld": false,
+      "kgDegraded": false,
+      "kgUnavailable": false,
+      "sidecar": {
+        "reachable": true,
+        "toolsListed": true,
+        "lastError": null,
+        "checkedAt": 1700000000000
+      },
+      "servedStamp": null,
+      "lastRefresh": null,
+      "stage": "idle",
+      "currentRun": null,
+      "materialize": "rdflib",
+      "executionMode": {
+        "effective": "github-actions",
+        "source": "default",
+        "setting": "github-actions"
+      },
+      "restate": null
+    }
+  }
+}

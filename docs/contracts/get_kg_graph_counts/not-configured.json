@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"error\":\"kg-graph-source-not-configured\"}"
+      }
+    ],
+    "structuredContent": {
+      "error": "kg-graph-source-not-configured"
+    }
+  }
+}

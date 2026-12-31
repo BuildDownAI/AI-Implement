@@ -1,0 +1,33 @@
+{
+  "request": {
+    "args": {
+      "query": "contract",
+      "limit": 2
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"content\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"{\\\"results\\\":[{\\\"iri\\\":\\\"https://kg.contract.test/resource/a\\\",\\\"type\\\":\\\"Learning\\\",\\\"title\\\":\\\"First row\\\",\\\"snippet\\\":\\\"snippet-a\\\"},{\\\"iri\\\":\\\"https://kg.contract.test/resource/b\\\",\\\"type\\\":\\\"Decision\\\",\\\"title\\\":\\\"Second row\\\",\\\"snippet\\\":\\\"snippet-b\\\"}]}\"\n    }\n  ]\n}"
+      }
+    ],
+    "structuredContent": {
+      "results": [
+        {
+          "iri": "https://kg.contract.test/resource/a",
+          "type": "Learning",
+          "title": "First row",
+          "snippet": "snippet-a"
+        },
+        {
+          "iri": "https://kg.contract.test/resource/b",
+          "type": "Decision",
+          "title": "Second row",
+          "snippet": "snippet-b"
+        }
+      ]
+    }
+  }
+}

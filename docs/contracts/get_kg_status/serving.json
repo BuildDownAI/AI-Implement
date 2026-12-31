@@ -1,0 +1,43 @@
+{
+  "request": {
+    "args": {}
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"running\": false,\n  \"deployHeld\": false,\n  \"kgDegraded\": false,\n  \"kgUnavailable\": false,\n  \"sidecar\": {\n    \"reachable\": true,\n    \"toolsListed\": true,\n    \"lastError\": null,\n    \"checkedAt\": 1700000000000\n  },\n  \"servedStamp\": \"stamp-after\",\n  \"lastRefresh\": {\n    \"ok\": true,\n    \"at\": 1700000000000,\n    \"detail\": \"refresh served\",\n    \"stampBefore\": \"stamp-before\",\n    \"stampAfter\": \"stamp-after\"\n  },\n  \"stage\": \"serving\",\n  \"currentRun\": null,\n  \"materialize\": \"rdflib\",\n  \"executionMode\": {\n    \"effective\": \"github-actions\",\n    \"source\": \"default\",\n    \"setting\": \"github-actions\"\n  },\n  \"restate\": null\n}"
+      }
+    ],
+    "structuredContent": {
+      "running": false,
+      "deployHeld": false,
+      "kgDegraded": false,
+      "kgUnavailable": false,
+      "sidecar": {
+        "reachable": true,
+        "toolsListed": true,
+        "lastError": null,
+        "checkedAt": 1700000000000
+      },
+      "servedStamp": "stamp-after",
+      "lastRefresh": {
+        "ok": true,
+        "at": 1700000000000,
+        "detail": "refresh served",
+        "stampBefore": "stamp-before",
+        "stampAfter": "stamp-after"
+      },
+      "stage": "serving",
+      "currentRun": null,
+      "materialize": "rdflib",
+      "executionMode": {
+        "effective": "github-actions",
+        "source": "default",
+        "setting": "github-actions"
+      },
+      "restate": null
+    }
+  }
+}

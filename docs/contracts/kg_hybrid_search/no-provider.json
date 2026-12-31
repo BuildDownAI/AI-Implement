@@ -1,0 +1,17 @@
+{
+  "request": {
+    "args": {
+      "query": "contract"
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "no memory provider is configured"
+      }
+    ],
+    "isError": true
+  }
+}

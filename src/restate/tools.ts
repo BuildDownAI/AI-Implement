@@ -88,6 +88,11 @@ import type {
   ModelSetupRefusal,
   SetModelSettingsAnswer,
 } from "../model-setup-answers.js";
+import type {
+  GetKgGraphCountsAnswer,
+  GetKgStatusAnswer,
+  GetPipelineScheduleAnswer,
+} from "../kg-read-answers.js";
 import type { AddProjectAnswer, CreateIssueAnswer, IssueDispatchStatusAnswer, ListProjectsAnswer, UpdateProjectSettingsAnswer } from "../project-tool-answers.js";
 import { RunnerBackend } from "./runner-backend.js";
 import { PipelineSchedule } from "./pipeline-schedule.js";
@@ -1338,12 +1343,15 @@ function kgStageFromLastRefresh(last: KgRefreshStatus["lastRefresh"]): KgRefresh
   return "failed";
 }
 
+export const GetKgStatusArgsSchema = z.object({});
+
 export const getKgStatusTool = tool(
-  { description: GET_KG_STATUS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
+  { description: GET_KG_STATUS_DESCRIPTION, input: GetKgStatusArgsSchema, role: "user", operation: "read" },
   async (ctx): Promise<ToolResponse> => {
     const toolDeps = kgRefreshToolDeps;
     if (!toolDeps) {
-      return { content: [{ type: "text", text: JSON.stringify({ error: "KG refresh is not configured" }, null, 2) }] };
+      const unconfigured: GetKgStatusAnswer = { error: "KG refresh is not configured" };
+      return { structuredContent: unconfigured, content: [{ type: "text", text: JSON.stringify(unconfigured, null, 2) }] };
     }
     const inFlight = await ctx.objectClient(KgRepo, toolDeps.kgSourceRepo).status();
     const flyProfile = await ctx.objectClient(FlyMachineProfile, "kg-refresh").get();
@@ -1433,7 +1441,8 @@ export const getKgStatusTool = tool(
       ...(flyProfile ? { flyMachine: { ...flyProfile.config, source: flyProfile.source } } : {}),
       restate: restateKey ? { service: "KgRefresh", key: restateKey } : null,
     };
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    const answer: GetKgStatusAnswer = result;
+    return { structuredContent: answer, content: [{ type: "text", text: JSON.stringify(answer, null, 2) }] };
   },
 );
 
@@ -1593,9 +1602,11 @@ const KG_TOOL_DESCRIPTIONS: Record<string, string> = {
  * tool's response is always `{ content, isError }` (the `tool()` wrapper's fixed contract),
  * never a top-level JSON-RPC `error`.
  */
+export const KgToolArgsSchema = z.record(z.string(), z.unknown());
+
 function kgTool(name: string) {
   return tool(
-    { description: KG_TOOL_DESCRIPTIONS[name] ?? name, input: z.record(z.string(), z.unknown()), role: "user", operation: "read" },
+    { description: KG_TOOL_DESCRIPTIONS[name] ?? name, input: KgToolArgsSchema, role: "user", operation: "read" },
     async (_ctx, input): Promise<ToolResponse> => {
       const provider = getKgMemoryProvider();
       if (!provider) {
@@ -2093,23 +2104,31 @@ export const setPipelineScheduleTool = tool(
 export const GET_PIPELINE_SCHEDULE_DESCRIPTION =
   "Returns a pipeline's schedule as { pipeline, schedule, nextOccurrence }. schedule is null when none was set and the pipeline has no default; nextOccurrence is the next fire time (ISO), or null when the schedule is off. When no KG source repo is configured the answer carries available: false and a null schedule.";
 
+export const GetPipelineScheduleArgsSchema = z.object({
+  pipeline: z.string().describe("The scheduled pipeline, e.g. kg-refresh"),
+});
+
 export const getPipelineScheduleTool = tool(
   {
     description: GET_PIPELINE_SCHEDULE_DESCRIPTION,
-    input: z.object({ pipeline: z.string().describe("The scheduled pipeline, e.g. kg-refresh") }),
+    input: GetPipelineScheduleArgsSchema,
     role: "user",
     operation: "read",
   },
   async (ctx, input): Promise<ToolResponse> => {
     const { pipeline } = input.args;
     if (kgRefreshToolDeps === null) {
-      const unbound = { pipeline, schedule: null, nextOccurrence: null, available: false };
-      return { content: [{ type: "text", text: JSON.stringify(unbound, null, 2) }] };
+      const unbound: GetPipelineScheduleAnswer = { pipeline, schedule: null, nextOccurrence: null, available: false };
+      return { structuredContent: unbound, content: [{ type: "text", text: JSON.stringify(unbound, null, 2) }] };
     }
     const state = await ctx.objectClient(PipelineSchedule, pipeline).get();
-    const { nextOccurrence, ...schedule } = state ?? {};
-    const result = { pipeline, schedule: state ? schedule : null, nextOccurrence: nextOccurrence ?? null };
-    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+    if (!state) {
+      const empty: GetPipelineScheduleAnswer = { pipeline, schedule: null, nextOccurrence: null };
+      return { structuredContent: empty, content: [{ type: "text", text: JSON.stringify(empty, null, 2) }] };
+    }
+    const { nextOccurrence, ...schedule } = state;
+    const result: GetPipelineScheduleAnswer = { pipeline, schedule, nextOccurrence: nextOccurrence ?? null };
+    return { structuredContent: result, content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
   },
 );
 
@@ -3119,10 +3138,13 @@ export const setKgGraphSourceTool = tool(
 export const GET_KG_GRAPH_COUNTS_DESCRIPTION =
   "Count triples in every named graph of the Stardog KG database (user role, read-only). Use it to find which graph holds extra or missing data after a refresh. Answers { db, graphs: [{ graph, triples }], totalTriples }; totalTriples sums every named graph and can exceed the stardog-verify count because Stardog's own graphs (tag:stardog:...) are included. Refusals: kg-graph-source-not-configured, not-stardog (a local-graph image), stardog-values-missing. A Stardog failure answers { error: \"stardog-query-failed\", detail }. Each call is one billed Stardog query.";
 
+export const GetKgGraphCountsArgsSchema = z.object({});
+
 export const getKgGraphCountsTool = tool(
-  { description: GET_KG_GRAPH_COUNTS_DESCRIPTION, input: z.object({}), role: "user", operation: "read" },
+  { description: GET_KG_GRAPH_COUNTS_DESCRIPTION, input: GetKgGraphCountsArgsSchema, role: "user", operation: "read" },
   async (ctx): Promise<ToolResponse> => {
-    const reply = (result: Record<string, unknown>): ToolResponse => ({
+    const reply = (result: GetKgGraphCountsAnswer): ToolResponse => ({
+      structuredContent: result,
       content: [{ type: "text", text: JSON.stringify(result) }],
     });
     const deps = kgGraphSourceToolDeps;

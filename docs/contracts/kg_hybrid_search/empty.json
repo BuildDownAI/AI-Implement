@@ -1,0 +1,20 @@
+{
+  "request": {
+    "args": {
+      "query": "contract",
+      "limit": 2
+    }
+  },
+  "status": 200,
+  "response": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"content\": [\n    {\n      \"type\": \"text\",\n      \"text\": \"{\\\"results\\\":[]}\"\n    }\n  ]\n}"
+      }
+    ],
+    "structuredContent": {
+      "results": []
+    }
+  }
+}
