@@ -1,6 +1,7 @@
 /**
- * `KgRepo` — a Virtual Object, one per run key (a customer KG source repo slug, or the fixed
- * `kg-base` key in base mode), that is the single-flight lock for kg-refresh (AII-894). It replaces the ad hoc in-memory
+ * `KgRepo` — a Virtual Object, one per run key (a customer KG source repo slug in customer
+ * mode, or the fixed `kg-base` key in base mode), that is the single-flight lock for kg-refresh
+ * (AII-894). It replaces the ad hoc in-memory
  * running/stage bookkeeping in `KgRefreshHandle` (`src/kg-refresh.ts`) with one journaled
  * marker: `trigger` mints a trigger id and hands it to `KgRefresh.run` exactly once; a
  * second `trigger` while that marker is fresh is told a refresh is already in progress.

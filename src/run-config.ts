@@ -172,7 +172,7 @@ export interface RunConfigV1 {
   prNumber?: string;
   baseBranch?: string;
   runnerPhase?: "implementation" | "gap-analysis" | "planning" | "kg-refresh";
-  /** Refresh run identity (owner/repo): the KG repo in customer mode, the code repo in base mode. */
+  /** Refresh run identity (owner/repo): the customer KG repo in customer mode, the picked project's owner/repo in base mode. */
   kgSourceRepo?: string;
   baseline?: KgSnapshotBaseline;
   kgBaseMode?: true;
