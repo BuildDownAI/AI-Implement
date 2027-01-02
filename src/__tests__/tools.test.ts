@@ -23,6 +23,7 @@ import {
   kgStageForStep,
   GET_KG_STATUS_DESCRIPTION,
   getKgStatusTool,
+  SERVED_STAMP_READ_TIMEOUT_MS,
   setFlyMachineProfileTool,
   getTenantHealth,
   listOrchestratorWarnings,
@@ -1535,6 +1536,38 @@ describe("migrated read handlers (AII-711)", () => {
     it("servedStamp is null when readServedStamp rejects", async () => {
       const status = await stageFor({ readServedStamp: async () => { throw new Error("sidecar down"); } });
       expect(status.servedStamp).toBeNull();
+    });
+
+    describe("the time limit of the live stamp read (AII-2643)", () => {
+      const noStamp = { ok: false, at: 1, detail: "timed out", stampBefore: null, stampAfter: null } as RefreshOutcome;
+
+      beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it("servedStamp is null when readServedStamp never settles", async () => {
+        const pending = stageFor({ last: noStamp, readServedStamp: () => new Promise<string | null>(() => {}) });
+        await vi.advanceTimersByTimeAsync(SERVED_STAMP_READ_TIMEOUT_MS);
+        const status = await pending;
+        expect(SERVED_STAMP_READ_TIMEOUT_MS).toBe(5_000);
+        expect(status.servedStamp).toBeNull();
+        expect(status.stage).toBe("failed");
+      });
+
+      it("a read that rejects after the limit leaves servedStamp null", async () => {
+        let reject!: (err: Error) => void;
+        const pending = stageFor({ last: noStamp, readServedStamp: () => new Promise<string | null>((_resolve, rej) => { reject = rej; }) });
+        await vi.advanceTimersByTimeAsync(SERVED_STAMP_READ_TIMEOUT_MS);
+        expect((await pending).servedStamp).toBeNull();
+        // Vitest fails the run if this rejection is unhandled.
+        reject(new Error("sidecar down"));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      it("a read that wins leaves no pending timer", async () => {
+        const status = await stageFor({ last: noStamp, readServedStamp: async () => "live-stamp" });
+        expect(status.servedStamp).toBe("live-stamp");
+        expect(vi.getTimerCount()).toBe(0);
+      });
     });
 
     it("restate: marker triggerId wins, else lastRefresh.dispatchId, else null", async () => {
