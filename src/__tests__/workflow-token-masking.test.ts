@@ -14,6 +14,35 @@ const files = [
 ];
 
 for (const file of files) {
+  describe(`${file} forwarded-secret masking`, () => {
+    const workflow = parse(readFileSync(file, "utf8"));
+    const job = workflow.jobs.implement ?? workflow.jobs.plan;
+    const step = job.steps.find((step: { name: string }) => step.name === "Forward repository secrets");
+
+    it("escapes mask command data while preserving forwarded values and CRLF parsing", () => {
+      const envPath = join(testDir("forwarded-secrets"), "github-env");
+      const value = "a%25%0A%0D\rb";
+      const result = spawnSync("bash", ["-e", "-c", step.run], {
+        env: {
+          PATH: process.env.PATH,
+          FORWARDED_ENV: `TOKEN=${value}\r\nORDINARY=plain=value\r\n`,
+          GITHUB_ENV: envPath,
+        },
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe("");
+      expect(result.stdout.split("\n").filter((line) => line.startsWith("::add-mask::"))).toEqual([
+        "::add-mask::a%2525%250A%250D%0Db",
+        "::add-mask::plain=value",
+      ]);
+      const exported = readFileSync(envPath, "utf8");
+      const entries = [...exported.matchAll(/^([A-Z_]+)<<([^\n]+)\n([^\n]*)\n\2\n/gm)]
+        .map(([, name, , value]) => [name, value]);
+      expect(entries).toEqual([["TOKEN", value], ["ORDINARY", "plain=value"]]);
+      expect(exported).toContain("AI_IMPLEMENT_FORWARDED_SECRETS=TOKEN,ORDINARY\n");
+    });
+  });
   describe(`${file} callback-token bootstrap`, () => {
     const workflow = parse(readFileSync(file, "utf8"));
     const job = workflow.jobs.implement ?? workflow.jobs.plan;
