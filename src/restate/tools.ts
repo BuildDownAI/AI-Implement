@@ -1345,6 +1345,9 @@ function kgStageFromLastRefresh(last: KgRefreshStatus["lastRefresh"]): KgRefresh
 
 export const GetKgStatusArgsSchema = z.object({});
 
+/** Less than the control plane's 10 s limit per tool call. The sidecar call itself is not stopped. */
+export const SERVED_STAMP_READ_TIMEOUT_MS = 5_000;
+
 export const getKgStatusTool = tool(
   { description: GET_KG_STATUS_DESCRIPTION, input: GetKgStatusArgsSchema, role: "user", operation: "read" },
   async (ctx): Promise<ToolResponse> => {
@@ -1369,10 +1372,18 @@ export const getKgStatusTool = tool(
     if (!recordStamp) {
       // A failure before the rail leaves no stamp on the record while a graph still serves.
       recordStamp = await ctx.run("read-served-stamp", async () => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          return await toolDeps.readServedStamp();
+          return await Promise.race([
+            toolDeps.readServedStamp(),
+            new Promise<null>((resolve) => {
+              timer = setTimeout(() => resolve(null), SERVED_STAMP_READ_TIMEOUT_MS);
+            }),
+          ]);
         } catch {
           return null;
+        } finally {
+          clearTimeout(timer);
         }
       });
     }
