@@ -787,6 +787,29 @@ describe("SidecarMemoryProvider probe", () => {
       }
     });
 
+    it("ends the series on a tested store switch, so the next single time limit records no error", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        await timeLimitAt(p, SERIES_START);
+        await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS);
+        expect(isKgUnavailable()).toBe(true);
+
+        // The Stardog test answered the store, so the old series says nothing about it.
+        p.clearStoreError();
+        queueResponse(200, toolsListResult(ALL_SIX_TOOLS));
+        expect((await p.probe("list-only")).lastError).toBeNull();
+        expect(isKgUnavailable()).toBe(false);
+
+        // Inside the old series' window, but this is a new series, so no error.
+        expect(await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS + 1)).toEqual(STORE_STARTING);
+        expect(isKgUnavailable()).toBe(false);
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("records no series error on a local store's time limit, and still re-probes", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {

@@ -238,9 +238,14 @@ export class SidecarMemoryProvider implements MemoryProvider {
    * Drops a cached remote-store error (AII-1974). Called after a tested switch to
    * Stardog: the old error describes the store the test just proved reachable, so a
    * following list-only probe must not carry it onto `GET /`. Sends no Stardog query.
+   *
+   * The time-limit series ends with it (AII-2644): the switch test answered the store, so a
+   * single time limit on the newly tested store must start a new series rather than inherit
+   * the age of one that began before the store answered.
    */
   clearStoreError(): void {
     this.storeError = null;
+    this.endRemoteStoreTimeLimitSeries();
   }
 
   /**
