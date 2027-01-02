@@ -3,6 +3,7 @@ import http from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   KG_TOOL_CAPABILITY,
+  STORE_START_LIMIT_MS,
   SidecarMemoryProvider,
   UnknownMemoryProviderError,
   isKgUnavailable,
@@ -667,10 +668,143 @@ describe("SidecarMemoryProvider probe", () => {
       const before = { ...sidecarHealth };
       queueHang();
       expect(await makeProvider().callKgTool("kg_search", {})).toEqual({
-        ok: false, error: "The knowledge graph store is starting. Try again in one minute.",
+        ok: false, error: "The knowledge graph store is starting. Try again in two minutes.",
       });
       expect(sidecarHealth).toEqual(before);
       expect(mockHttpRequest).toHaveBeenCalledTimes(1);
+    });
+
+    // ---- Remote store time-limit series (AII-2644) ----
+
+    const STORE_STARTING = { ok: false, error: "The knowledge graph store is starting. Try again in two minutes." };
+    const SERIES_START = Date.parse("2027-01-02T10:00:00.000Z");
+
+    /** One `callKgTool` that stops at the request time limit, with `Date.now()` pinned to `at`. */
+    async function timeLimitAt(p: SidecarMemoryProvider, at: number): Promise<KgToolResult> {
+      vi.setSystemTime(at);
+      queueHang();
+      return p.callKgTool("kg_search", {});
+    }
+
+    it("records an error once remote time limits span the start limit", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        const probeSpy = vi.spyOn(p, "probe");
+        expect(await timeLimitAt(p, SERIES_START)).toEqual(STORE_STARTING);
+        expect(isKgUnavailable()).toBe(false);
+
+        expect(await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS)).toEqual(STORE_STARTING);
+        expect(sidecarHealthFields().kgUnavailable).toBe(true);
+        expect(sidecarHealthFields().sidecar.lastError).toContain(new Date(SERIES_START).toISOString());
+        expect(mockHttpRequest).toHaveBeenCalledTimes(2);
+        expect(probeSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("records no error for time limits closer together than the start limit", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        expect(await timeLimitAt(p, SERIES_START)).toEqual(STORE_STARTING);
+        expect(await timeLimitAt(p, SERIES_START + Math.floor(STORE_START_LIMIT_MS / 2))).toEqual(STORE_STARTING);
+        expect(isKgUnavailable()).toBe(false);
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("starts a new series when time limits are more than the start limit apart", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        expect(await timeLimitAt(p, SERIES_START)).toEqual(STORE_STARTING);
+        expect(await timeLimitAt(p, SERIES_START + 2 * STORE_START_LIMIT_MS)).toEqual(STORE_STARTING);
+        expect(isKgUnavailable()).toBe(false);
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("ends the series on a result that is not a time limit", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        expect(await timeLimitAt(p, SERIES_START)).toEqual(STORE_STARTING);
+
+        vi.setSystemTime(SERIES_START + Math.floor(STORE_START_LIMIT_MS / 2));
+        queueResponse(200, JSON.stringify({ error: { message: "bad query" } }));
+        expect(await p.callKgTool("kg_search", {})).toEqual({ ok: false, error: "bad query" });
+
+        expect(await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS)).toEqual(STORE_STARTING);
+        expect(isKgUnavailable()).toBe(false);
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps the recorded error across a list-only probe", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        await timeLimitAt(p, SERIES_START);
+        await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS);
+        const recorded = sidecarHealthFields().sidecar.lastError;
+        expect(recorded).toContain(new Date(SERIES_START).toISOString());
+
+        queueResponse(200, toolsListResult(ALL_SIX_TOOLS));
+        expect((await p.probe("list-only")).lastError).toBe(recorded);
+        expect(sidecarHealthFields().kgUnavailable).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("clears the recorded error on a good result, and the next series must start again", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const p = makeProvider();
+        await timeLimitAt(p, SERIES_START);
+        await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS);
+        expect(isKgUnavailable()).toBe(true);
+
+        vi.setSystemTime(SERIES_START + 2 * STORE_START_LIMIT_MS);
+        queueResponse(200, JSON.stringify({ result: { hits: [] } }));
+        expect(await p.callKgTool("kg_search", {})).toEqual({ ok: true, result: { hits: [] } });
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+        expect(isKgUnavailable()).toBe(false);
+
+        expect(await timeLimitAt(p, SERIES_START + 2 * STORE_START_LIMIT_MS + 1)).toEqual(STORE_STARTING);
+        expect(isKgUnavailable()).toBe(false);
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("records no series error on a local store's time limit, and still re-probes", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        kgImage.remote = false;
+        const p = makeProvider();
+        // The local re-probe is fired without being awaited; stub it so this test sees the call
+        // without sending a second request.
+        const probeSpy = vi.spyOn(p, "probe").mockResolvedValue({ reachable: true, toolsListed: true, lastError: null, checkedAt: 0 });
+        expect(await timeLimitAt(p, SERIES_START)).toEqual({ ok: false, error: "KG sidecar error" });
+        expect(probeSpy).toHaveBeenCalledWith("full");
+        expect(await timeLimitAt(p, SERIES_START + STORE_START_LIMIT_MS)).toEqual({ ok: false, error: "KG sidecar error" });
+        expect(mockHttpRequest).toHaveBeenCalledTimes(2);
+        expect(isKgUnavailable()).toBe(false);
+        expect(sidecarHealthFields().sidecar.lastError).toBeNull();
+      } finally {
+        kgImage.remote = true;
+        vi.useRealTimers();
+      }
     });
 
     it("returns the sidecar's JSON-RPC error to a caller", async () => {

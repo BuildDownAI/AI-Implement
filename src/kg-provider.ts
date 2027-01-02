@@ -84,7 +84,11 @@ export const sidecarHealth: SidecarHealth = {
   checkedAt: null,
 };
 
-/** True when the last completed probe failed. A never-probed sidecar is not "unavailable". */
+/**
+ * True when the health record carries an error: the last completed probe failed, or a remote
+ * store has not answered tool calls for `STORE_START_LIMIT_MS`. A never-probed sidecar is not
+ * "unavailable".
+ */
 export function isKgUnavailable(): boolean {
   return sidecarHealth.lastError !== null;
 }
@@ -120,6 +124,13 @@ const PROBE_THROTTLE_MS = 60_000;
  * unresolved forever, which stalls startServer() and postBootNotice() along with it.
  */
 const SIDECAR_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a series of remote-store request time limits may last before it is reported as an
+ * unavailable store. A stopped Stardog endpoint needs approximately two minutes to start, so a
+ * start is expected; 5 minutes without an answer is not a start (AII-2644).
+ */
+export const STORE_START_LIMIT_MS = 5 * 60_000;
 
 /**
  * Extract the JSON-RPC response from a sidecar reply. The Python MCP SDK's
@@ -215,12 +226,49 @@ export class SidecarMemoryProvider implements MemoryProvider {
   private storeError: string | null = null;
 
   /**
+   * The first and the latest request time limit of the current series of remote-store time
+   * limits (AII-2644). Two times, not a count: three calls inside the two minutes of one start
+   * must not warn, and two calls an hour apart are separate starts because the endpoint stopped
+   * between them, so the second must not add to the first's age. Both null means no series.
+   */
+  private storeTimeLimitSeriesStart: number | null = null;
+  private storeTimeLimitSeriesLatest: number | null = null;
+
+  /**
    * Drops a cached remote-store error (AII-1974). Called after a tested switch to
    * Stardog: the old error describes the store the test just proved reachable, so a
    * following list-only probe must not carry it onto `GET /`. Sends no Stardog query.
    */
   clearStoreError(): void {
     this.storeError = null;
+  }
+
+  /**
+   * Adds the current request time limit to the series and records an error once the series has
+   * lasted `STORE_START_LIMIT_MS` (AII-2644). A limit more than `STORE_START_LIMIT_MS` after the
+   * previous one starts a new series: the endpoint stopped again in between, so the old start
+   * says nothing about this one. Sends no request and starts no re-probe — the stopped call
+   * itself starts the endpoint.
+   *
+   * `storeError` is set as well as the health record: the next list-only probe records
+   * `lastError: this.storeError`, so a health record alone would be overwritten by it.
+   */
+  private recordRemoteStoreTimeLimit(): void {
+    const now = Date.now();
+    if (this.storeTimeLimitSeriesStart === null || this.storeTimeLimitSeriesLatest === null || now - this.storeTimeLimitSeriesLatest > STORE_START_LIMIT_MS) {
+      this.storeTimeLimitSeriesStart = now;
+    }
+    this.storeTimeLimitSeriesLatest = now;
+    if (now - this.storeTimeLimitSeriesStart < STORE_START_LIMIT_MS) return;
+    const message = `The knowledge graph store has not answered since ${new Date(this.storeTimeLimitSeriesStart).toISOString()}`;
+    this.storeError = message;
+    recordSidecarHealth({ reachable: true, toolsListed: true, lastError: message });
+  }
+
+  /** Ends the current series of remote-store time limits; any other call result breaks it. */
+  private endRemoteStoreTimeLimitSeries(): void {
+    this.storeTimeLimitSeriesStart = null;
+    this.storeTimeLimitSeriesLatest = null;
   }
 
   constructor(
@@ -566,10 +614,14 @@ export class SidecarMemoryProvider implements MemoryProvider {
     };
 
     const { result, parsed, handshakeError } = await this.sendWithSessionRetry(target, transport, PROBE_HEADERS, send);
+    if (isRemoteKgStore() && !result.ok && result.error.code === "ETIMEDOUT") {
+      this.recordRemoteStoreTimeLimit();
+      return { ok: false, error: "The knowledge graph store is starting. Try again in two minutes." };
+    }
+    // Every other result ends the series, including a local store's time limit. Reset once here
+    // rather than in the good-result block below, which most of the later returns never reach.
+    this.endRemoteStoreTimeLimitSeries();
     if (!result.ok) {
-      if (isRemoteKgStore() && result.error.code === "ETIMEDOUT") {
-        return { ok: false, error: "The knowledge graph store is starting. Try again in one minute." };
-      }
       void this.maybeReprobe();
       return { ok: false, error: this.describeConnectionFailure(result.error) };
     }

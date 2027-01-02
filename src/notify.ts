@@ -59,8 +59,8 @@ export interface DeployNotification {
   detail?: string | null; // Only the "deploy-failed" kind: the reason code.
   commit?: string | null; // The "available", "deploy-failed" and "deploy-cancelled" kinds — there is no image to reference yet.
   kgDegraded?: boolean; // True when embeddings were not built — /mcp serves lexical-only search.
-  kgUnavailable?: boolean; // True when the last sidecar liveness probe failed (AII-648/650).
-  sidecarError?: string | null; // The probe's lastError, shown alongside kgUnavailable.
+  kgUnavailable?: boolean; // True when the sidecar's health record carries an error: a failed liveness probe, or a remote store that has not answered tool calls for five minutes (AII-648/650, AII-2644).
+  sidecarError?: string | null; // The health record's lastError, shown alongside kgUnavailable.
 }
 
 // Human label for a run phase, reused across notification kinds (dispatch, completion, …).

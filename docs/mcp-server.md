@@ -520,10 +520,11 @@ return HTTP 200 with an MCP envelope: `{ "content": [{ "type": "text", "text":
 `get_tenant_health` takes `{ "args": {} }` (no arguments). Its report contains
 `runnerMode: { mode, source }`, the counts `inFlightJobCount`,
 `awaitingDecisionCount`, `pendingGapfillCount`, and `projectCount`, `kgDegraded`
-(embeddings degraded), `kgUnavailable` (last sidecar probe failed), `sidecar`
+(embeddings degraded), `kgUnavailable` (the last sidecar probe failed, or a remote
+store has not answered tool calls for five minutes), `sidecar`
 (`reachable`, `toolsListed`, `lastError`, `checkedAt`), and `restate` (`sidecar`
 and `registration` status). `checkedAt` is epoch milliseconds or `null` before a
-probe; `lastError` is `null` without a probe error. `restateRetentionDays` and
+probe; `lastError` is `null` with neither a probe error nor a recorded store error. `restateRetentionDays` and
 `volumeSnapshotRetentionDays` are days. `kgRefreshPreflight` is `null` when no
 refresh source is available, and in usable base mode it is `null` when the
 orchestrator has no project (not a failed preflight); otherwise it probes the

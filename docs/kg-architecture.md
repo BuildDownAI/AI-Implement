@@ -245,7 +245,7 @@ Every soft failure that skips real work must leave a receipt. The embed step wri
 `/app/kg/.embeddings-failed`, which `docker-entrypoint.sh` turns into `KG_EMBEDDINGS_DEGRADED=1` at
 boot, surfaced as `kgDegraded` on `GET /`, in the deploy notification, and in `get_tenant_health`
 (AII-422). See [deployment.md](deployment.md#kg-embeddings-health).
-Liveness is a second, independent signal: the boot-time probe's result is surfaced as `kgUnavailable` and
+Liveness is a second, independent signal: the probe's result — and a remote store that has not answered tool calls for five minutes — is surfaced as `kgUnavailable` and
 `sidecar` on the same three reads and in the Knowledge graph card on the Knowledge Graph Pipelines page
 (`/admin#kg-pipelines`; AII-648, AII-650). See [deployment.md](deployment.md#kg-sidecar-health).
 
